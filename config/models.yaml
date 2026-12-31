@@ -1,0 +1,51 @@
+# Model profiles. An agent names one of these; `--profile` or AGENT_PROVIDER overrides it.
+# provider: anthropic | openai_compat
+# Strings may use ${VAR} or ${VAR:-default} for environment substitution.
+
+default_profile: claude
+
+profiles:
+  claude:
+    provider: anthropic
+    model: claude-opus-5-6
+    effort: medium
+    max_tokens: 16000
+    context_window: 1000000
+    input_cost_per_mtok: 4.0
+    output_cost_per_mtok: 20.0
+    fallbacks: default          # server-side refusal fallback; set to none to disable
+
+  claude-cheap:
+    provider: anthropic
+    model: claude-haiku-5-5
+    effort: low
+    max_tokens: 4096
+    context_window: 1000000
+    input_cost_per_mtok: 0.10
+    output_cost_per_mtok: 0.50
+    fallbacks: none             # no server-side fallback exists for Haiku
+
+  local-agent:
+    provider: openai_compat
+    base_url: ${OLLAMA_BASE_URL:-http://localhost:11434/v1}
+    model: qwen3:8b
+    native_tools: true
+    max_tokens: 4096
+    context_window: 16384
+
+  local-small:
+    provider: openai_compat
+    base_url: ${OLLAMA_BASE_URL:-http://localhost:11434/v1}
+    model: qwen3:4b
+    native_tools: true
+    max_tokens: 2048
+    context_window: 16384
+
+  company-gw:
+    provider: openai_compat
+    base_url: ${COMPANY_LLM_URL}
+    api_key_env: COMPANY_LLM_API_KEY
+    model: ${COMPANY_LLM_MODEL}
+    native_tools: true
+    max_tokens: 4096
+    context_window: 32768

@@ -1,0 +1,309 @@
+# Agent Suite Plan: provider-agnostic, local-first
+
+Status: 2026-12-31. Phase 0 scaffold built and tested (19 unit tests, local smoke test
+passed with Ollama). Claude smoke test pending credentials. Phases 1 to 5 not started.
+
+## 1. Goal and constraints
+
+Build a small suite of agents for a data scientist's daily work (research digests,
+document Q&A, tool-using tasks) that:
+
+- runs on **Claude today** and on **local open-weight models tomorrow** with a config
+  change, not a rewrite;
+- does **not depend on Claude Code** or any single vendor's harness. Claude Code can be
+  a client of the suite while it is available, never a dependency;
+- keeps **documents, indexes and memory on the local machine** (or the company network),
+  so the only thing that ever leaves is a prompt, and only when a cloud provider is selected;
+- is understandable and maintainable by one person.
+
+Assumptions (correct me where wrong):
+
+| Assumption | Value |
+| --- | --- |
+| Language | Python |
+| Machine | Apple M2 Pro, 16 GB unified memory, macOS. uv installed. No Ollama or Docker yet. System Python is 3.9, so uv will manage a 3.12 interpreter. |
+| Documents | Can be read locally. Sending them to a cloud model is a per-run choice, off by default. |
+| Digest delivery | Markdown files in this repo first. Email or Teams webhook later. |
+| Domain | Aviation and air traffic management (ATM), plus agentic AI and harness engineering. |
+
+## 2. Design principles
+
+1. **One model interface, many providers.** Every agent talks to a `Provider` protocol.
+   Two adapters cover almost everything: the Anthropic SDK, and the OpenAI-compatible
+   chat API that Ollama, llama.cpp, vLLM, LM Studio, OpenAI, Azure and most company
+   gateways expose.
+2. **Agents are data, not code.** An agent is a YAML or markdown file: name, prompt,
+   tool allowlist, model profile, output format. The harness is generic. If the harness
+   is replaced by a framework later, the agent files carry over.
+3. **Tools are portable.** Tools are plain Python functions with typed arguments, exposed
+   through the Model Context Protocol (MCP) when another client needs them. MCP is
+   supported by every major client and framework, so tools built once are not stranded.
+4. **Degrade gracefully.** A local 8B model will be weaker at long tool-using loops than
+   Claude. Agents are designed with few, well-described tools and short loops, and every
+   agent has a "no tools" fallback mode (retrieval and summarisation still work).
+5. **Measure before trusting.** A small eval set per agent runs against every model
+   profile, so the decision "which tasks can go local" is a table, not a guess.
+6. **The Claude-off drill must pass.** With `AGENT_PROVIDER=local` and the network off,
+   every agent must still run. Nothing outside `llm/anthropic.py` may import `anthropic`.
+
+## 3. Architecture
+
+```
+ ┌──────────────── clients ─────────────────┐
+ │ CLI  │ MCP server (Claude Code, Cursor,  │
+ │      │ Open WebUI, VS Code, ...)  │ cron │
+ └──────┴───────────────┬───────────┴───────┘
+                        ▼
+ ┌────────────────── harness ───────────────┐
+ │ agent loader · loop · tool dispatch ·    │
+ │ budgets · context trimming · run logs    │
+ └───────┬────────────────┬─────────────────┘
+         ▼                ▼
+ ┌─── Provider ───┐  ┌─── tools ───────────────────────────┐
+ │ anthropic.py   │  │ search_web · fetch_url · arxiv ·    │
+ │ openai_compat  │  │ semantic_scholar · rss · hn ·       │
+ │ (ollama, vllm, │  │ query_docs (RAG) · run_python ·     │
+ │  llama.cpp,    │  │ files · save_note · MCP client      │
+ │  lm studio,    │  └──────────┬──────────────────────────┘
+ │  company gw)   │             ▼
+ └────────────────┘  ┌─── local data ──────────────────────┐
+                     │ LanceDB index · SQLite (seen, runs) │
+                     │ memory/profile.md · notes/ · digests│
+                     └─────────────────────────────────────┘
+```
+
+## 4. Component decisions
+
+Each row says what people commonly use, what this plan picks, and why.
+
+| Concern | Common choices | Pick | Why |
+| --- | --- | --- | --- |
+| Model access | LiteLLM, LangChain wrappers, raw SDKs | Own `Provider` protocol with 2 adapters (Anthropic SDK, `openai` package with `base_url`) | Two adapters cover Claude plus every local and company server. No dependency on a gateway's release cadence for new Claude features. LiteLLM stays an optional third adapter. |
+| Agent loop | LangGraph, Pydantic AI, CrewAI, smolagents, own loop | Own thin loop (target under 400 lines) | Maximum understanding of the harness, which is also a learning goal. Migration path: Pydantic AI if multi-agent graphs are needed; it is model-agnostic and speaks MCP. |
+| Tool protocol | Framework-specific tool classes, MCP | Python functions + MCP | Portable across clients and frameworks. |
+| PDF parsing | PyMuPDF, Unstructured, Docling, Marker | Docling, PyMuPDF fallback | Docling keeps tables and headings, which matter for standards and papers. Needs Python 3.10+. |
+| Embeddings | OpenAI, Voyage, bge, nomic, Qwen3-Embedding | bge-m3 locally (sentence-transformers or Ollama) | Multilingual, long input, runs on CPU/Metal. No data leaves. |
+| Vector store | Chroma, LanceDB, Qdrant, pgvector, FAISS | LanceDB | Embedded, file-based, hybrid vector + full-text search built in. No server to run. Qdrant if a server is wanted later. |
+| Retrieval | Vector only, hybrid + rerank | Hybrid (vector + BM25) with reciprocal rank fusion, then bge-reranker-v2-m3 | The standard recipe; the reranker is the single biggest quality win for RAG. |
+| Web search | Tavily, Brave, Serper, SearXNG, ddgs | `ddgs` (no key) to start, Brave API when a key is approved, SearXNG if Docker becomes available | Pluggable backend behind one `search_web` tool. |
+| Scholarly sources | arXiv API, Semantic Scholar, OpenAlex | All three as separate tools | Free, structured, no scraping. |
+| Page fetching | requests + BeautifulSoup, trafilatura, Jina reader | httpx + trafilatura, PDF via Docling | Clean main text, local, cached in SQLite. |
+| Scheduling | cron, launchd, APScheduler, Airflow, GitHub Actions | launchd/cron now; Airflow or Prefect if the company has one | Simplest thing that fires weekly. |
+| Memory | Vendor memory features, mem0, files | `memory/profile.md` + SQLite seen-table + notes indexed into RAG | Transparent, editable, portable. |
+| Observability | Langfuse, Phoenix, LangSmith, OpenTelemetry | JSONL run logs + CLI viewer; Langfuse (self-hosted) optional | Zero infra to start. |
+| Evals | promptfoo, DeepEval, pydantic-evals, pytest | pytest cases + optional LLM judge, run as a model matrix | Fits a data scientist's workflow. |
+| UI | Streamlit, Gradio, Open WebUI, Chainlit | CLI first; Open WebUI via the MCP server or OpenAI-compatible endpoint later | The suite stays UI-independent. |
+
+### 4.1 Model layer
+
+```python
+class Provider(Protocol):
+    def complete(self, *, system: str, messages: list[Message],
+                 tools: list[ToolSpec] | None, response_schema: dict | None,
+                 stream: bool) -> Response: ...
+    capabilities: Capabilities  # tools, json_schema, vision, context_window, cost
+```
+
+- `Response` is normalised: `text`, `tool_calls[{id, name, args}]`, `usage`, `stop_reason`.
+- `AnthropicProvider`: native SDK, default `claude-opus-5-6`, adaptive thinking, prompt
+  caching on system prompt and tools. Anthropic-only extras (citations, server-side web
+  search) are exposed as optional capabilities that an agent may use but never requires.
+- `OpenAICompatProvider`: `openai` package with `base_url`. Handles native function
+  calling. A `TextToolParser` fallback extracts a JSON tool call from plain text for
+  models without native tool support.
+- `config/models.yaml` holds profiles, for example:
+
+```yaml
+profiles:
+  claude:        {provider: anthropic, model: claude-opus-5-6}
+  claude-cheap:  {provider: anthropic, model: claude-haiku-5-5}
+  local-agent:   {provider: openai_compat, base_url: http://localhost:11434/v1, model: qwen3:8b}
+  local-small:   {provider: openai_compat, base_url: http://localhost:11434/v1, model: qwen3:4b}
+  company-gw:    {provider: openai_compat, base_url: ${COMPANY_LLM_URL}, model: ${COMPANY_LLM_MODEL}}
+embeddings:      {backend: sentence_transformers, model: BAAI/bge-m3}
+reranker:        {backend: sentence_transformers, model: BAAI/bge-reranker-v2-m3}
+```
+
+- Each agent names a default profile. `AGENT_PROVIDER=local` overrides all profiles at
+  once; `--profile` overrides per run.
+
+### 4.2 Harness
+
+- Loop: build system prompt (agent prompt + memory profile) → call provider → dispatch
+  tool calls (parallel when tools are marked read-only) → append results → repeat until
+  no tool calls, or a budget trips (max steps, max tokens, wall clock).
+- Context trimming: when the transcript exceeds a threshold, replace the oldest tool
+  results with one-line summaries. Simple and provider-independent.
+- Confirmation gate: tools marked `requires_confirmation` (send email, write to an
+  external system) pause for a yes in the CLI, or are refused in unattended runs.
+- Every run writes `runs/<date>/<id>.jsonl` with messages, tool calls, latency, tokens
+  and estimated cost.
+
+### 4.3 Tools
+
+Core set, each a typed Python function with a docstring that doubles as the tool
+description:
+
+`search_web`, `fetch_url`, `search_arxiv`, `search_semantic_scholar`, `search_openalex`,
+`read_rss`, `search_hn`, `search_github`, `query_docs`, `read_file`, `list_dir`,
+`run_python` (subprocess in a dedicated venv with a timeout; Docker later if allowed),
+`save_note`, `remember`.
+
+External systems (GitHub, Jira, Confluence, Drive) attach through an MCP client so no
+custom integration code is owned. The suite also runs as an MCP server, which is how
+Claude Code, Claude Desktop, Cursor or Open WebUI can call the agents today.
+
+### 4.4 Document pipeline (RAG)
+
+1. Ingest a folder: Docling → markdown with headings, tables and page numbers.
+   Also docx, pptx, html, md, txt.
+2. Chunk by structure (heading-aware), roughly 500 to 800 tokens, small overlap.
+   Prefix each chunk with `doc title > section path` (cheap contextual retrieval).
+   Optional: a local small model writes a one-sentence context per chunk, free of charge.
+3. Embed with bge-m3, store in LanceDB with the text indexed for BM25.
+4. Query: hybrid search → fusion → rerank → top k chunks with `doc`, `page`, `section`.
+5. Answer: the prompt requires `[doc p.N]` markers; a post-check rejects citations to
+   chunks that were not retrieved.
+6. Long-context mode: if the whole document fits the selected model's context, skip
+   retrieval and pass it whole (Claude: 1M tokens; local: 32k to 128k). Threshold in config.
+7. Eval: a golden question set per corpus; report retrieval hit rate and answer
+   faithfulness per model profile.
+
+### 4.5 Research pipeline (field watcher)
+
+- `config/sources.yaml`: arXiv categories and queries (cs.AI, cs.MA, cs.SE for harnesses;
+  ATM-specific queries), Semantic Scholar and OpenAlex queries, RSS feeds (EUROCONTROL,
+  SESAR JU, FAA NextGen, ICAO newsroom, Anthropic, OpenAI, DeepMind, selected blogs),
+  Hacker News, GitHub search for "built with" projects in aviation.
+- Pipeline: collect over a lookback window → dedup against the seen-table (URL, DOI,
+  title hash) → triage relevance against `memory/profile.md` with a small model →
+  cluster by theme with the best available model → synthesise one paragraph, strongest
+  sources and a "so what" line per cluster → write `digests/YYYY-MM-DD.md` → deliver
+  (file now; email or Teams webhook later) → mark seen.
+- On-demand deep research: a question is decomposed into sub-questions, each searched
+  and fetched, then synthesised with inline citations and a "confidence and gaps" section.
+- Cost: with Claude, a weekly digest is typically cents to a few dollars. Local: free, slower.
+
+### 4.6 Memory
+
+- `memory/profile.md`: interests, glossary (ATM terms, internal project names),
+  preferences. Injected into every system prompt. Edited by hand or via `remember`.
+- SQLite `seen` table for the watcher.
+- `notes/`: saved summaries and paper notes, indexed into LanceDB, so the document
+  agent can answer "what did I read about X in November".
+
+## 5. The agents
+
+| Agent | Purpose | Tools | Default profile | Local feasibility |
+| --- | --- | --- | --- | --- |
+| field-watcher | Weekly digest on configured topics; on-demand deep research | search_web, fetch_url, arxiv, semantic_scholar, openalex, rss, hn, github, save_note | claude (triage on local-small) | Good for collect, dedup and triage. Synthesis quality drops on 8B; acceptable for a digest. |
+| doc-qa | Ask questions over a folder of documents with page citations; summarise one document | query_docs, read_file | local-agent | Excellent. Designed to run fully offline. |
+| paper-notes | Turn a PDF or arXiv link into a fixed-template note (problem, method, data, results, limitations, relevance to ATM) | fetch_url, read_file, save_note | local-agent | Good. Single-document summarisation suits small models. |
+| task-runner | Multi-step tasks with tools: dataset first-look, scripts, GitHub or Jira via MCP | run_python, files, MCP client | claude | Weakest locally. Keep tool count small; expect to hand-hold an 8B model. |
+| dataset-firstlook | Profile a CSV or parquet: schema, nulls, distributions, leakage suspects, starter notebook | run_python, read_file | local-agent | Good, because most work is in the code it writes and runs. |
+
+Each agent is one file under `config/agents/`, for example:
+
+```yaml
+name: doc-qa
+profile: local-agent
+tools: [query_docs, read_file]
+max_steps: 6
+system: |
+  You answer questions strictly from retrieved passages. Cite every claim as [doc p.N].
+  If the passages do not contain the answer, say so.
+```
+
+## 6. Local models on this machine (M2 Pro, 16 GB)
+
+Budget about 10 to 11 GB for the model plus KV cache, leaving room for the OS, the
+embedding model and the reranker. Sizes below are approximate at Q4_K_M quantisation.
+
+| Role | Candidates | Approx. memory | Note |
+| --- | --- | --- | --- |
+| Agent and tool calling | Qwen3 8B, Llama 3.1 8B, Ministral 8B | 5 to 6 GB | Qwen3 8B has the strongest tool calling in this class as of mid-2026. |
+| Fast triage and extraction | Qwen3 4B, Gemma 3 4B, Llama 3.2 3B | 2.5 to 3 GB | Used for relevance scoring and chunk context. |
+| Summarisation-heavy | Gemma 3 12B | about 8 GB | Good prose, weaker tool calls. Short context only at 16 GB. |
+| Embeddings | bge-m3, nomic-embed-text, Qwen3-Embedding-0.6B | 0.5 to 1.2 GB | bge-m3 is the default. |
+| Reranker | bge-reranker-v2-m3 | about 1 GB | |
+
+Not recommended at 16 GB: 14B models with long context, anything 20B and above,
+30B mixture-of-experts models.
+
+Runtimes: Ollama first (one install, OpenAI-compatible endpoint at `/v1`). LM Studio or
+`mlx-lm` for a faster Apple-silicon backend later. llama.cpp server if fine control is
+needed. All of them plug into the same `openai_compat` adapter.
+
+Two caveats. Model recommendations age fast; check the Berkeley Function Calling
+Leaderboard and similar before pinning a model. And if the company has a shared GPU
+server, vLLM serving a 32B to 70B model through the same adapter changes the feasibility
+column above substantially. Worth asking.
+
+## 7. Repository layout
+
+```
+agent_template/
+  PLAN.md
+  README.md
+  pyproject.toml              # uv-managed, Python 3.12
+  config/
+    models.yaml               # provider profiles, embeddings, reranker
+    sources.yaml              # field-watcher sources
+    agents/
+      field-watcher.yaml
+      doc-qa.yaml
+      paper-notes.yaml
+      task-runner.yaml
+      dataset-firstlook.yaml
+  src/agentkit/
+    llm/        base.py, anthropic.py, openai_compat.py, text_tool_parser.py
+    harness/    loop.py, registry.py, budget.py, context.py, confirm.py, runlog.py
+    tools/      web.py, scholarly.py, feeds.py, files.py, python_exec.py, docs.py, notes.py
+    rag/        ingest.py, chunk.py, embed.py, store.py, retrieve.py, cite.py
+    agents/     loader.py, watcher.py, research.py
+    memory/     profile.py, seen.py
+    mcp/        server.py, client.py
+    cli.py                    # agentkit chat | ask | ingest | watch | research | evals | runs
+  memory/profile.md
+  data/                       # gitignored: raw docs, lancedb/, agentkit.sqlite, cache/
+  digests/
+  notes/
+  evals/                      # cases per agent, model-matrix runner
+  tests/
+  scripts/                    # launchd plist, cron line, ollama pull list
+```
+
+## 8. Roadmap
+
+Effort is for one person working part-time on it.
+
+| Phase | Deliverable | Done when |
+| --- | --- | --- |
+| 0. Scaffold (1 day) | uv project, config loader, both providers, `ping` tool, run logs | `agentkit chat --profile claude` and `--profile local-agent` both answer and both call `ping`. |
+| 1. doc-qa (3 to 4 days) | ingest, index, hybrid retrieval, rerank, cited answers, long-context mode | A folder of ATM PDFs is queryable offline with page citations; golden QA set passes an agreed threshold on local-agent. |
+| 2. field-watcher (3 to 5 days) | source adapters, dedup, triage, digest writer, launchd job, deep-research command | First weekly digest lands in `digests/`; a second run reports no repeats. |
+| 3. task-runner and dataset-firstlook (3 to 5 days) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. |
+| 4. paper-notes and memory (2 days) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. |
+| 5. Evals, MCP server, UI (3 days) | model matrix report, MCP server exposing agents, optional Open WebUI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. |
+| Ongoing | Quarterly model refresh; Claude-off drill each release | Drill passes. |
+
+## 9. The Claude-off drill
+
+Run before each tagged release:
+
+1. `export AGENT_PROVIDER=local`, disable the network.
+2. `agentkit evals run --all`.
+3. Every agent completes; scores may drop but nothing errors.
+4. `grep -r "import anthropic" src/ | grep -v llm/anthropic.py` returns nothing.
+
+If the company later blocks all cloud models, step 1 becomes the permanent default and
+nothing else changes. If it instead offers a company-hosted model gateway, add a profile
+pointing at it; no code changes.
+
+## 10. Open questions
+
+1. Digest delivery: file only, or also email or Teams?
+2. Is there a company GPU or model gateway already? It changes which agents can go local.
+3. Which MCP connectors are permitted (GitHub, Jira, Confluence, Drive)?
+4. Additional ATM sources beyond EUROCONTROL, SESAR JU, FAA, ICAO, ATM Seminar, DASC?
+5. Can Ollama (or LM Studio) be installed on the work laptop?
