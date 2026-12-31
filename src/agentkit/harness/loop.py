@@ -58,7 +58,7 @@ def run_agent(
     emit = on_event or (lambda kind, payload: None)
     log = run_log.write if run_log else (lambda kind, **payload: None)
 
-    tools = registry.specs(agent.tools) if agent.tools else []
+    tools = registry.specs(registry.resolve(agent.tools)) if agent.tools else []
     native = provider.capabilities.native_tools
     system = build_system_prompt(agent, memory_profile, tools if (tools and not native) else None)
 
@@ -104,7 +104,7 @@ def run_agent(
             break
 
         all_calls.extend(calls)
-        results = _execute(calls, registry, confirm, emit, log)
+        results = _execute(calls, registry, agent, confirm, emit, log)
 
         if native:
             for call, res in zip(calls, results):
@@ -138,9 +138,19 @@ def run_agent(
 # ---------------------------------------------------------------- tool execution
 
 
+def needs_confirmation(agent: AgentConfig, spec: ToolSpec | None) -> bool:
+    """The tool's own flag, overridden per agent by `auto_approve` (never ask) and `confirm` (always ask)."""
+    if spec is None:
+        return False
+    if spec.name in agent.auto_approve:
+        return False
+    return spec.requires_confirmation or spec.name in agent.confirm
+
+
 def _execute(
     calls: list[ToolCall],
     registry: ToolRegistry,
+    agent: AgentConfig,
     confirm: Confirmer | None,
     emit: EventHandler,
     log: Callable[..., None],
@@ -152,11 +162,15 @@ def _execute(
         spec = registered.spec if registered else None
         emit("tool_call", {"call": call})
         log("tool_call", id=call.id, name=call.name, args=call.args)
-        if spec is not None and spec.requires_confirmation:
+        if needs_confirmation(agent, spec):
             if confirm is None:
-                res = ToolResult("Tool requires confirmation and no approver is available.", is_error=True)
+                res = ToolResult(
+                    "Tool requires confirmation and no approver is available (unattended run). "
+                    "Explain what you would do instead.",
+                    is_error=True,
+                )
             elif not confirm(call):
-                res = ToolResult("User declined this tool call.")
+                res = ToolResult("User declined this tool call. Do not retry it; ask what to do instead.")
             else:
                 res = registry.call(call.name, call.args)
         else:
@@ -167,7 +181,9 @@ def _execute(
 
     results: list[ToolResult | None] = [None] * len(calls)
     parallel = [
-        i for i, c in enumerate(calls) if (r := registry.get(c.name)) and r.spec.read_only and not r.spec.requires_confirmation
+        i
+        for i, c in enumerate(calls)
+        if (r := registry.get(c.name)) and r.spec.read_only and not needs_confirmation(agent, r.spec)
     ]
     if len(parallel) > 1:
         with ThreadPoolExecutor(max_workers=min(8, len(parallel))) as pool:

@@ -154,9 +154,11 @@ class AgentConfig:
     system: str
     description: str = ""
     profile: str | None = None
-    tools: list[str] = field(default_factory=list)
+    tools: list[str] = field(default_factory=list)  # names or globs such as github_*
     max_steps: int = 8
     use_memory: bool = True
+    confirm: list[str] = field(default_factory=list)  # always ask before these tools
+    auto_approve: list[str] = field(default_factory=list)  # never ask for these, even if the tool asks by default
 
 
 def agents_dir(root: Path) -> Path:
@@ -185,6 +187,52 @@ def load_agent(root: Path, name: str) -> AgentConfig:
         tools=list(raw.get("tools") or []),
         max_steps=int(raw.get("max_steps", 8)),
         use_memory=bool(raw.get("use_memory", True)),
+        confirm=list(raw.get("confirm") or []),
+        auto_approve=list(raw.get("auto_approve") or []),
+    )
+
+
+# ------------------------------------------------------------------------- tools
+
+
+@dataclass
+class SandboxConfig:
+    """Where model-written Python runs. Not a security boundary: a subprocess with a scrubbed
+    environment, a timeout and its own working folder. `run_python` asks before running."""
+
+    python: str = ""  # interpreter; empty = ~/.venvs/agentkit-sandbox/bin/python if present, else this one
+    workspace: str = "data/workspace"  # working directory; files the code writes land here
+    timeout_seconds: int = 60
+    max_output_chars: int = 8000
+    packages: list[str] = field(default_factory=lambda: ["pandas", "pyarrow", "matplotlib", "duckdb"])
+
+
+@dataclass
+class FilesConfig:
+    """Which paths the file tools may touch."""
+
+    roots: list[str] = field(default_factory=lambda: [".", "~/Downloads", "~/Desktop", "~/Documents"])
+    deny: list[str] = field(
+        default_factory=lambda: [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", ".netrc"]
+    )
+    max_chars: int = 20_000
+
+
+@dataclass
+class ToolsConfig:
+    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    files: FilesConfig = field(default_factory=FilesConfig)
+
+
+def load_tools_config(root: Path) -> ToolsConfig:
+    """Read config/tools.yaml; every key is optional and defaults apply when the file is absent."""
+    path = root / "config" / "tools.yaml"
+    raw = expand_env(yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+    if not isinstance(raw, dict):
+        raise ConfigError("config/tools.yaml must be a mapping")
+    return ToolsConfig(
+        sandbox=SandboxConfig(**_pick(raw.get("sandbox") or {}, SandboxConfig)),
+        files=FilesConfig(**_pick(raw.get("files") or {}, FilesConfig)),
     )
 
 

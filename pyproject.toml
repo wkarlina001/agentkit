@@ -18,6 +18,7 @@ dependencies = [
     "feedparser>=6.0.14",
     "trafilatura>=2.4.0",
     "ddgs>=9.16.3",
+    "pandas>=3.1.2",
 ]
 
 [project.scripts]

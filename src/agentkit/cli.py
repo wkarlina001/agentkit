@@ -13,6 +13,8 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
+from rich.syntax import Syntax
 from rich.table import Table
 
 from . import __version__
@@ -31,7 +33,11 @@ from .harness.runlog import list_runs, read_run
 from .llm import make_provider
 from .llm.base import Message
 
-app = typer.Typer(no_args_is_help=True, help="Provider-agnostic, local-first agent harness.")
+app = typer.Typer(
+    no_args_is_help=True,
+    help="Provider-agnostic, local-first agent harness.",
+    pretty_exceptions_show_locals=False,  # tracebacks without pages of local variables
+)
 console = Console()
 err = Console(stderr=True)
 
@@ -60,6 +66,7 @@ def chat(
     once: str | None = typer.Option(None, "--once", "-m", help="Send one message and exit"),
     no_memory: bool = typer.Option(False, "--no-memory", help="Do not inject memory/profile.md"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show tool calls and usage"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve every tool call that would ask (run_python, write_file, ...)"),
 ) -> None:
     """Chat with an agent. Interactive unless --once is given."""
     root = _bootstrap()
@@ -74,13 +81,31 @@ def chat(
         _fail(str(e))
         return
 
+    # External tool servers the agent refers to (github_* and the like) are connected now.
+    from .mcp import connect_for_patterns
+
+    for conn in connect_for_patterns(
+        root, default_registry, agent_cfg.tools, on_error=lambda spec, e: err.print(f"[yellow]mcp {spec.name}: {e}[/yellow]")
+    ):
+        info = conn.client.server_info
+        console.print(f"[dim]mcp {conn.spec.name}: {len(conn.registered)} tools from {info.get('name', '?')}[/dim]")
+    try:
+        resolved = default_registry.resolve(agent_cfg.tools)
+    except KeyError as e:
+        _fail(str(e))
+        return
+
     memory = "" if no_memory else load_memory_profile(root)
-    console.print(f"[dim]agent={agent_cfg.name} profile={prof.name} model={prof.model} tools={agent_cfg.tools}[/dim]")
+    console.print(f"[dim]agent={agent_cfg.name} profile={prof.name} model={prof.model} tools={resolved}[/dim]")
 
     history: list[Message] = []
 
     def confirm(call) -> bool:  # noqa: ANN001
-        return typer.confirm(f"Allow {call.name}({json.dumps(call.args)})?", default=False)
+        if yes:
+            console.print(f"[dim]auto-approved {call.name}[/dim]")
+            return True
+        _show_call(call)
+        return typer.confirm(f"Allow {call.name}?", default=False)
 
     def on_event(kind: str, payload: dict) -> None:
         if not verbose:
@@ -137,6 +162,21 @@ def chat(
         if text in ("/quit", "/exit", "/q"):
             break
         send(text)
+
+
+def _show_call(call) -> None:  # noqa: ANN001
+    """Print what a tool is about to do, so the yes/no is informed."""
+    args = call.args if isinstance(call.args, dict) else {}
+    if call.name == "run_python" and isinstance(args.get("code"), str):
+        title = f"run_python · timeout {args.get('timeout_seconds', 60)} s"
+        console.print(Panel(Syntax(args["code"], "python", theme="ansi_dark", word_wrap=True), title=title))
+    elif call.name == "write_file":
+        content = str(args.get("content", ""))
+        preview = content[:1500] + ("\n…" if len(content) > 1500 else "")
+        mode = " (append)" if args.get("append") else ""
+        console.print(Panel(preview, title=f"write_file → {args.get('path')}{mode}", highlight=False))
+    else:
+        console.print(Panel(json.dumps(args, indent=2, ensure_ascii=False)[:2000], title=call.name, highlight=False))
 
 
 # -------------------------------------------------------------------- listings
@@ -347,6 +387,49 @@ def doctor() -> None:
         store.close()
     else:
         console.print("[dim]info watcher has not run yet: agentkit watch run[/dim]")
+
+    # Task tools: sandbox, file roots, MCP servers
+    from .config import load_tools_config
+    from .sandbox import Sandbox
+    from .tools.files import FilePolicy
+
+    try:
+        tcfg = load_tools_config(root)
+    except ConfigError as e:
+        bad(f"tools.yaml: {e}")
+        tcfg = None
+    if tcfg is not None:
+        sb = Sandbox(root, tcfg.sandbox)
+        info = sb.describe(probe_packages=True)
+        where = "dedicated venv" if info["dedicated_venv"] else "project venv; scripts/sandbox_setup.sh creates a separate one"
+        if info.get("missing"):
+            warn(f"sandbox: {info['python']} ({where}); missing {' '.join(info['missing'])}")
+        else:
+            good(f"sandbox: {info['python']} ({where}); {' '.join(info.get('packages') or [])} importable")
+        roots = FilePolicy.from_config(root, tcfg.files).roots
+        missing_roots = [str(r) for r in roots if not r.exists()]
+        good(f"file tools: {len(roots)} allowed roots" + (f"; not found: {', '.join(missing_roots)}" if missing_roots else ""))
+    try:
+        import pandas  # noqa: F401
+    except ImportError:
+        bad("missing dependency pandas: run `uv sync`")
+    from .mcp import load_mcp_config
+
+    try:
+        mcfg = load_mcp_config(root)
+        if mcfg.servers:
+            for spec in mcfg.servers.values():
+                state = "enabled" if spec.enabled else "disabled"
+                target = spec.url or f"{spec.command} {' '.join(spec.args)}".strip()
+                secret_ok = all(v for v in (*spec.headers.values(), *spec.env.values()))
+                if spec.enabled and not secret_ok:
+                    warn(f"mcp {spec.name}: a header or env value is empty; set the variable or its secret command")
+                else:
+                    good(f"mcp {spec.name} ({state}, {spec.transport}): {target[:70]}")
+        else:
+            console.print("[dim]info no MCP servers configured (config/mcp.yaml)[/dim]")
+    except ConfigError as e:
+        bad(f"mcp.yaml: {e}")
 
     raise typer.Exit(code=0 if ok else 1)
 
@@ -853,6 +936,179 @@ def research(
         f"in={res.usage.input_tokens} out={res.usage.output_tokens} {res.seconds:.0f}s"
         + (f" saved={res.path.relative_to(root)}" if res.path else "") + f" log={log.path.relative_to(root)}[/dim]"
     )
+
+
+# --------------------------------------------------------------------- firstlook
+
+
+@app.command()
+def firstlook(
+    path: Path = typer.Argument(..., help="CSV, TSV, parquet, feather, JSON lines or Excel file"),
+    target: str | None = typer.Option(None, "--target", "-t", help="Target column (inferred from names when omitted)"),
+    out: Path | None = typer.Option(None, "--out", help="Output folder (default reports/firstlook/<name>/)"),
+    profile: str | None = typer.Option(None, "--profile", "-p", help="Model profile for the observations section"),
+    model: str | None = typer.Option(None, "--model"),
+    no_narrative: bool = typer.Option(False, "--no-narrative", help="Skip the model step: profile, report and notebook only"),
+    max_rows: int = typer.Option(200_000, "--max-rows", help="Profile the first N rows"),
+    quiet: bool = typer.Option(False, "--quiet", "-q"),
+) -> None:
+    """First look at a dataset: profile, Markdown report, starter notebook, model-written observations."""
+    root = _bootstrap()
+    from .tasks.firstlook import run_firstlook
+
+    provider = None
+    prof_name = "none"
+    if not no_narrative:
+        try:
+            prof = resolve_profile(load_models(root), None, profile)
+            if model:
+                prof = replace(prof, model=model)
+            provider = make_provider(prof)
+            prof_name = prof.name
+        except ConfigError as e:
+            _fail(str(e))
+            return
+    if not path.exists():
+        _fail(f"no such file: {path}")
+        return
+    log = RunLog(root, "dataset-firstlook", prof_name)
+    log.write("request", path=str(path), target=target, max_rows=max_rows)
+    try:
+        res = run_firstlook(
+            path, root, target=target, out=out, provider=provider, memory_profile=load_memory_profile(root),
+            max_rows=max_rows, on_progress=_progress_printer(quiet),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.write("error", error=f"{type(e).__name__}: {e}")
+        _fail(f"{type(e).__name__}: {e}")
+        return
+    p = res.profile
+    log.write(
+        "done", rows=p.n_rows, cols=p.n_cols, target=p.target, leakage=[s.column for s in p.leakage],
+        warnings=p.warnings, narrative_error=res.narrative_error, usage=res.usage.as_dict(), seconds=res.seconds,
+        report=str(res.report_path),
+    )
+    console.print()
+    console.print(res.report_path.read_text(), markup=False, highlight=False)
+    rel = res.report_path.parent
+    try:
+        rel = rel.relative_to(root)
+    except ValueError:
+        pass
+    console.print(
+        f"[dim]{p.n_rows:,} rows × {p.n_cols} cols · target={p.target or 'none'} · leakage suspects={len(p.leakage)} · "
+        f"{res.seconds}s · in={res.usage.input_tokens} out={res.usage.output_tokens} · "
+        f"written to {rel}/ (report.md, starter.ipynb, profile.json) · log={log.path.relative_to(root)}[/dim]"
+    )
+    if res.narrative_error:
+        err.print(f"[yellow]observations section failed: {res.narrative_error}[/yellow]")
+
+
+# --------------------------------------------------------------------- sandbox
+
+sandbox_app = typer.Typer(help="The Python sandbox that run_python uses.", no_args_is_help=True)
+app.add_typer(sandbox_app, name="sandbox")
+
+
+@sandbox_app.command("info")
+def sandbox_info_cmd() -> None:
+    """Show the interpreter, workspace and importable packages."""
+    root = _bootstrap()
+    from .config import load_tools_config
+    from .sandbox import Sandbox
+
+    sb = Sandbox(root, load_tools_config(root).sandbox)
+    for k, v in sb.describe(probe_packages=True).items():
+        console.print(f"{k:>16}: {' '.join(v) if isinstance(v, list) else v}")
+
+
+@sandbox_app.command("run")
+def sandbox_run(
+    code: str = typer.Argument(..., help="Python source, or - to read it from stdin"),
+    timeout: int = typer.Option(60, "--timeout"),
+) -> None:
+    """Run a snippet in the sandbox exactly as the run_python tool would."""
+    root = _bootstrap()
+    from .config import load_tools_config
+    from .sandbox import Sandbox, format_result
+
+    src = sys.stdin.read() if code == "-" else code
+    sb = Sandbox(root, load_tools_config(root).sandbox)
+    console.print(format_result(sb.run(src, timeout=timeout), sb.cfg.max_output_chars), markup=False, highlight=False)
+
+
+# ------------------------------------------------------------------------- mcp
+
+mcp_app = typer.Typer(help="External tool servers (config/mcp.yaml).", no_args_is_help=True)
+app.add_typer(mcp_app, name="mcp")
+
+
+@mcp_app.command("list")
+def mcp_list(
+    tools: bool = typer.Option(False, "--tools", help="Also list each server's tools"),
+    server: str | None = typer.Option(None, "--server", "-s", help="Only this server"),
+) -> None:
+    """Connect to each enabled server and show what it offers."""
+    root = _bootstrap()
+    from .mcp import McpError, connect_server, load_mcp_config, select_tools
+
+    try:
+        cfg = load_mcp_config(root, only=[server] if server else None)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    if not cfg.servers:
+        console.print("no MCP servers configured; see config/mcp.yaml")
+        return
+    for spec in cfg.servers.values():
+        if not spec.enabled:
+            console.print(f"[dim]{spec.name}: disabled[/dim]")
+            continue
+        started = time.monotonic()
+        try:
+            conn = connect_server(spec)
+        except McpError as e:
+            err.print(f"[red]{spec.name}[/red]: {e}")
+            continue
+        info = conn.client.server_info
+        chosen = select_tools(spec, conn.tools)
+        console.print(
+            f"[green]{spec.name}[/green] ({spec.transport}): {info.get('name', '?')} {info.get('version', '')[:30]} · "
+            f"{len(chosen)} of {len(conn.tools)} tools exposed · {time.monotonic() - started:.1f}s"
+        )
+        if tools:
+            for t in chosen:
+                ro = "read-only" if t.read_only else "asks first"
+                first = (t.description or "").strip().splitlines()[0][:110] if t.description else ""
+                console.print(f"  - {spec.name}_{t.name} ({ro}) {first}", markup=False, highlight=False)
+        conn.close()
+
+
+@mcp_app.command("call")
+def mcp_call(
+    server: str = typer.Argument(..., help="Server name from config/mcp.yaml"),
+    tool: str = typer.Argument(..., help="Tool name as the server exposes it (without the server prefix)"),
+    arguments: str = typer.Argument("{}", help="JSON object of arguments"),
+) -> None:
+    """Call one tool directly, for debugging a server."""
+    root = _bootstrap()
+    from .mcp import McpError, connect_server, load_mcp_config
+
+    try:
+        cfg = load_mcp_config(root, only=[server])
+        spec = cfg.get(server)
+        args = json.loads(arguments)
+    except (ConfigError, json.JSONDecodeError) as e:
+        _fail(str(e))
+        return
+    try:
+        conn = connect_server(spec)
+        text = conn.client.call_tool(tool, args)
+    except McpError as e:
+        _fail(str(e))
+        return
+    console.print(text, markup=False, highlight=False)
+    conn.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,36 @@
+# External tool servers (Model Context Protocol). An agent uses a server by listing
+# `<server>_<tool>` names or a glob such as `github_*` in its tools; the server is started
+# or contacted only then. Tools a server marks read-only run freely; anything else asks first.
+
+# Secrets: when the variable is unset, the command's output is used (no shell). The gh CLI's
+# token works for the GitHub remote server, so no personal access token has to be created.
+secret_commands:
+  GITHUB_TOKEN: gh auth token
+
+servers:
+  github:
+    # GitHub's hosted server, read-only variant. Issues, pull requests, code, commits.
+    url: https://api.githubcopilot.com/mcp/readonly
+    headers:
+      Authorization: Bearer ${GITHUB_TOKEN}
+    # Keep the list short: every tool schema costs prompt tokens on a local model.
+    tools:
+      - issue_read              # method: get | get_comments | get_sub_issues | get_labels
+      - list_issues
+      - search_issues
+      - pull_request_read       # method: get | get_diff | get_files | get_review_comments | get_reviews | get_status
+      - list_pull_requests
+      - get_file_contents
+      - search_code
+      - list_commits
+    timeout: 60
+    # Local alternative without the hosted endpoint (brew install github-mcp-server):
+    # command: github-mcp-server
+    # args: [stdio, --read-only, --toolsets, "issues,pull_requests,repos"]
+    # env: {GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"}
+
+  # Any stdio server works the same way, for example a filesystem server over a folder:
+  # downloads:
+  #   command: npx
+  #   args: ["-y", "@modelcontextprotocol/server-filesystem", "~/Downloads"]
+  #   enabled: false

@@ -104,24 +104,92 @@ launchctl kickstart -k gui/$(id -u)/com.agentkit.watch   # run it now
 scripts/install_launchd.sh --uninstall
 ```
 
+## Datasets: first look
+
+```bash
+uv run agentkit firstlook data/flights.csv                 # profile + report + notebook + model observations
+uv run agentkit firstlook data/flights.parquet --target is_delayed --no-narrative
+uv run agentkit chat --agent dataset-firstlook -v          # then: "profile ~/Downloads/x.csv and plot delay by origin"
+```
+
+`firstlook` is deterministic code first, model second. pandas reads the first
+200k rows (CSV with sniffed separator, parquet, feather, JSON lines, Excel),
+classifies every column (numeric, categorical, datetime, text, id, constant,
+empty), measures missing values, duplicates, cardinality, outliers, text that
+holds numbers or dates, case variants of the same category, and highly
+correlated pairs. It guesses the target from column names (or takes
+`--target`) and lists leakage suspects: columns that map one-to-one onto the
+target, correlate above 0.95 with it, or carry outcome-like names. The model
+only writes the "Observations and next steps" section from those numbers.
+Output goes to `reports/firstlook/<name>/` (gitignored): `report.md`,
+`starter.ipynb` (loads the data the same way, plots the basics, checks the
+suspects, stubs a baseline) and `profile.json`.
+
+The `dataset-firstlook` agent has the same profiler as a tool plus
+`run_python`, so follow-up questions become pandas code it writes and runs.
+
+## Tasks: files, Python and GitHub
+
+```bash
+uv run agentkit chat --agent task-runner -v               # read_file, list_dir, search_files, write_file,
+                                                          # run_python, pip_install, github_* (MCP)
+uv run agentkit chat --agent task-runner --yes            # approve every tool call up front
+uv run agentkit sandbox info                              # interpreter, workspace, packages
+uv run agentkit sandbox run 'import pandas; print(pandas.__version__)'
+uv run agentkit mcp list --tools                          # what each MCP server exposes
+uv run agentkit mcp call github issue_read '{"method":"get","owner":"o","repo":"r","issue_number":1}'
+```
+
+**Confirmation gate.** Tools that change something (`write_file`, `run_python`,
+`pip_install`, any MCP tool not marked read-only) show what they are about to do
+and wait for a yes. In unattended runs they are refused and the model is told
+so. An agent file can override per tool with `confirm: [...]` (always ask) and
+`auto_approve: [...]` (never ask); `--yes` approves everything for one session.
+
+**Python sandbox.** `run_python` writes the code to a cell file and runs it with
+`python -I` in `data/workspace/`, with a scrubbed environment (no API keys or
+tokens), a timeout, and a list of the files it wrote. It uses a dedicated
+interpreter when `scripts/sandbox_setup.sh` has created one (pandas, pyarrow,
+matplotlib, duckdb), otherwise the project's own. This keeps accidents out of
+the project environment; it is not a security boundary, which is why the
+confirmation gate is on by default. Settings live in `config/tools.yaml`,
+including the folders the file tools may touch (project, Downloads, Desktop,
+Documents by default) and a deny list for secret-looking files.
+
+**MCP.** `config/mcp.yaml` lists external tool servers. An agent uses one by
+naming its tools (`github_issue_read`) or a glob (`github_*`); the server is
+contacted only then, and its tools register as `<server>_<tool>`. Two
+transports: `command` + `args` for stdio servers, `url` + `headers` for
+Streamable HTTP. The default entry is GitHub's hosted read-only server, which
+accepts the token the `gh` CLI already has (`secret_commands` runs
+`gh auth token` when `GITHUB_TOKEN` is unset). Keep each server's `tools` list
+short: every schema costs prompt tokens, and a local 8B model loses the plot
+beyond a dozen tools.
+
 ## Layout
 
 ```
 config/models.yaml        provider profiles, embeddings, reranker, rag settings
 config/sources.yaml       field-watcher topics and sources
-config/agents/*.yaml      one agent per file: prompt, tools, profile, max_steps
+config/tools.yaml         sandbox interpreter, workspace, allowed file roots
+config/mcp.yaml           external MCP tool servers (GitHub by default)
+config/agents/*.yaml      one agent per file: prompt, tools, profile, max_steps, confirm rules
 memory/profile.md         injected into every system prompt
 digests/                  weekly digests; digests/research/ holds research briefs
 notes/                    notes saved by the save_note tool
+reports/firstlook/        dataset reports and starter notebooks (gitignored)
 evals/doc-qa/             questions.yaml; reports land in evals/reports/
-scripts/                  ollama_setup.sh, install_launchd.sh, launchd plist template
+scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh, launchd plist template
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
 src/agentkit/harness/     loop, tool registry, run logs
-src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes)
+src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, files, python_exec, data)
+src/agentkit/sandbox.py   subprocess runner behind run_python
+src/agentkit/mcp/         MCP client (stdio + Streamable HTTP), config, registry bridge
+src/agentkit/tasks/       firstlook pipeline
 src/agentkit/rag/         parse, chunk, embed, store, retrieve, rerank, answer, ingest
 src/agentkit/watch/       sources, items, seen, triage, digest, pipeline, research, fetch
 src/agentkit/evals/       eval runners
-data/                     LanceDB index, agentkit.sqlite seen-table and page cache (gitignored)
+data/                     LanceDB index, agentkit.sqlite, workspace/ for run_python (gitignored)
 runs/                     JSONL logs per run (gitignored)
 ```
 
@@ -167,6 +235,12 @@ To use Claude later: `ant auth login` (or `ANTHROPIC_API_KEY`), then
   it stays empty, check the feed by hand; some publishers leave stale feeds online.
 - Web search returns nothing: `ddgs` is occasionally rate limited; rerun, or use
   `--no-web` to rely on arXiv alone.
+- `mcp github: MCP server refused the credentials (HTTP 401)`: run `gh auth login`,
+  or put a fine-grained personal access token in `.env` as `GITHUB_TOKEN=...`.
+- `run_python` says a package is missing: `scripts/sandbox_setup.sh seaborn` adds
+  packages to the sandbox interpreter, or let the agent call `pip_install`.
+- `... is outside the allowed folders`: the file tools only see the roots listed
+  in `config/tools.yaml`; add the folder there.
 
 ## Tests
 

@@ -1,0 +1,16 @@
+# Settings for the file and Python tools. Every key is optional.
+
+sandbox:
+  # Interpreter for run_python. Empty: use ~/.venvs/agentkit-sandbox/bin/python when it exists
+  # (create it with scripts/sandbox_setup.sh), otherwise the project's own interpreter.
+  python: ""
+  workspace: data/workspace       # working directory for model-written code; gitignored
+  timeout_seconds: 60
+  max_output_chars: 8000          # stdout+stderr returned to the model; head and tail are kept
+  packages: [pandas, pyarrow, matplotlib, duckdb]   # installed by scripts/sandbox_setup.sh
+
+files:
+  # The file tools refuse paths outside these folders. "." is the project root.
+  roots: [".", "~/Downloads", "~/Desktop", "~/Documents"]
+  deny: [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", ".netrc"]
+  max_chars: 20000                # per read_file call

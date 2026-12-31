@@ -7,6 +7,7 @@ The first paragraph of the docstring is the tool description.
 
 from __future__ import annotations
 
+import fnmatch
 import inspect
 import json
 import typing
@@ -29,7 +30,7 @@ class ToolResult:
 class RegisteredTool:
     spec: ToolSpec
     fn: Callable[..., Any]
-    args_model: type[BaseModel]
+    args_model: type[BaseModel] | None  # None: arguments are passed through as given (MCP tools)
 
 
 class ToolRegistry:
@@ -76,6 +77,39 @@ class ToolRegistry:
 
         return deco
 
+    def register_raw(
+        self,
+        *,
+        name: str,
+        description: str,
+        parameters: dict[str, Any],
+        fn: Callable[..., Any],
+        read_only: bool = False,
+        requires_confirmation: bool = False,
+    ) -> RegisteredTool:
+        """Register a tool whose JSON schema is already known (an MCP tool, for example).
+
+        `fn` is called with the model's arguments as keyword arguments, unvalidated.
+        """
+        if name in self._tools:
+            raise ValueError(f"tool '{name}' is already registered")
+        schema = dict(parameters or {})
+        schema.setdefault("type", "object")
+        schema.setdefault("properties", {})
+        spec = ToolSpec(
+            name=name,
+            description=description or name,
+            parameters=schema,
+            read_only=read_only,
+            requires_confirmation=requires_confirmation,
+        )
+        registered = RegisteredTool(spec=spec, fn=fn, args_model=None)
+        self._tools[name] = registered
+        return registered
+
+    def unregister(self, name: str) -> None:
+        self._tools.pop(name, None)
+
     # -- lookup -------------------------------------------------------------
 
     def names(self) -> list[str]:
@@ -83,6 +117,23 @@ class ToolRegistry:
 
     def get(self, name: str) -> RegisteredTool | None:
         return self._tools.get(name)
+
+    def resolve(self, patterns: Iterable[str]) -> list[str]:
+        """Expand tool names and globs ('github_*') into registered names, in order, without duplicates.
+
+        A literal name that is not registered raises KeyError. A glob that matches nothing is
+        skipped, so an agent still runs when an optional MCP server is down.
+        """
+        out: list[str] = []
+        for pat in patterns:
+            if any(ch in pat for ch in "*?["):
+                matches = sorted(n for n in self._tools if fnmatch.fnmatchcase(n, pat))
+            elif pat in self._tools:
+                matches = [pat]
+            else:
+                raise KeyError(f"unknown tool '{pat}'. Registered: {', '.join(self.names()) or 'none'}")
+            out.extend(m for m in matches if m not in out)
+        return out
 
     def specs(self, names: Iterable[str] | None = None) -> list[ToolSpec]:
         """Specs for the given tool names (all tools when None). Unknown names raise."""
@@ -102,14 +153,19 @@ class ToolRegistry:
         t = self._tools.get(name)
         if t is None:
             return ToolResult(f"Unknown tool '{name}'. Available: {', '.join(self.names())}", is_error=True)
+        if not isinstance(args, dict):
+            return ToolResult(f"Invalid arguments for {name}: expected an object, got {type(args).__name__}", is_error=True)
+        if t.args_model is None:
+            kwargs = dict(args)
+        else:
+            try:
+                kwargs = t.args_model(**args).model_dump()
+            except ValidationError as e:
+                return ToolResult(f"Invalid arguments for {name}: {e}", is_error=True)
+            except TypeError as e:
+                return ToolResult(f"Invalid arguments for {name}: {e}", is_error=True)
         try:
-            parsed = t.args_model(**args)
-        except ValidationError as e:
-            return ToolResult(f"Invalid arguments for {name}: {e}", is_error=True)
-        except TypeError as e:
-            return ToolResult(f"Invalid arguments for {name}: {e}", is_error=True)
-        try:
-            result = t.fn(**parsed.model_dump())
+            result = t.fn(**kwargs)
         except Exception as e:  # noqa: BLE001 - the model must see tool failures
             return ToolResult(f"{type(e).__name__}: {e}", is_error=True)
         return ToolResult(_to_text(result))

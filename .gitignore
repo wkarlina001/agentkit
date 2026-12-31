@@ -8,3 +8,4 @@ dist/
 data/
 runs/
 evals/reports/
+reports/                # first-look reports are derived from your data; keep them local

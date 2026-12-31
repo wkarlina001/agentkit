@@ -4,9 +4,12 @@ Status: 2026-12-31. Phase 0 done (harness, two adapters, CLI; qwen3:8b smoke tes
 passed). Phase 1 done (ingest, hybrid retrieval, rerank, cited answers, whole-document
 mode, eval runner). Phase 2 done (six source adapters, SQLite seen-table, schema-constrained
 triage on qwen3:8b with thinking off, themed digest on qwen3:8b, `research` command,
-launchd installer; 65 unit tests). Ollama is the default; the user has no Anthropic API key, so
-the Anthropic adapter is untested against the live API. Code is on GitHub (private):
-https://github.com/wkarlina001/agentkit. Phases 3 to 5 not started.
+launchd installer). Phase 3 done (file tools with a path policy, Python sandbox, confirmation
+policy per agent, MCP client with stdio and Streamable HTTP transports bridged into the tool
+registry, GitHub read-only server, `firstlook` dataset pipeline, `task-runner` and
+`dataset-firstlook` agents; 95 unit tests). Ollama is the default; the user has no Anthropic
+API key, so the Anthropic adapter is untested against the live API. Code is on GitHub
+(private): https://github.com/wkarlina001/agentkit. Phases 4 and 5 not started.
 
 ## 1. Goal and constraints
 
@@ -158,6 +161,35 @@ External systems (GitHub, Jira, Confluence, Drive) attach through an MCP client 
 custom integration code is owned. The suite also runs as an MCP server, which is how
 Claude Code, Claude Desktop, Cursor or Open WebUI can call the agents today.
 
+As built (Phase 3):
+
+- `tools/files.py`: `read_file`, `list_dir`, `search_files`, `write_file` behind a `FilePolicy`
+  (allowed roots and a deny list from `config/tools.yaml`; `.git` and `.venv` never written).
+- `sandbox.py` + `tools/python_exec.py`: `run_python` writes a cell file and runs
+  `python -I` in `data/workspace/` with an allow-listed environment, a timeout (process group
+  killed), and a before/after snapshot that reports the files written. The interpreter is
+  `~/.venvs/agentkit-sandbox` when `scripts/sandbox_setup.sh` created it, else the project's.
+  `pip_install` and `sandbox_info` round it out. Not a security boundary; the gate is.
+- Confirmation policy: tools declare `requires_confirmation`; an agent file can add `confirm`
+  and `auto_approve` lists; the CLI shows the code or file about to be written and asks, or
+  `--yes` approves all. Unattended runs refuse and tell the model why.
+- `mcp/`: a 300-line synchronous client (initialize, tools/list with paging, tools/call;
+  server requests answered "not supported"), stdio and Streamable HTTP transports (SSE
+  parsing, session id), `config/mcp.yaml` with `secret_commands` (for example `gh auth token`
+  when `GITHUB_TOKEN` is unset, run only when a server is actually used), and a bridge that
+  registers tools as `<server>_<tool>` with `readOnlyHint` deciding whether the gate applies.
+  Agent tool lists accept globs (`github_*`); a glob that matches nothing is skipped so a
+  down server does not stop the agent. GitHub's hosted read-only server is the default entry
+  and accepted the gh CLI's OAuth token in testing (28 tools; 8 exposed).
+- `tasks/firstlook.py`: deterministic profile (column kinds, nulls, duplicates, outliers,
+  text-held numbers and dates, case variants, correlated pairs, target inference, leakage
+  suspects by one-to-one mapping, correlation and name hints), Markdown report, nbformat-4
+  starter notebook written as plain JSON, and a model-written observations section whose
+  numbers can only come from the profile. The `dataset-firstlook` agent has the profiler as a
+  tool plus `run_python` for follow-ups.
+- Lesson: keep MCP tool lists short. The GitHub server's full 28 read-only tools would add
+  several thousand prompt tokens per step; 8 well-chosen ones keep qwen3:8b within 16k context.
+
 ### 4.4 Document pipeline (RAG)
 
 1. Ingest a folder: Docling → markdown with headings, tables and page numbers.
@@ -223,8 +255,8 @@ Claude Code, Claude Desktop, Cursor or Open WebUI can call the agents today.
 | field-watcher | Weekly digest on configured topics; on-demand deep research | search_web, fetch_url, arxiv, semantic_scholar, openalex, rss, hn, github, save_note | claude (triage on local-small) | Good for collect, dedup and triage. Synthesis quality drops on 8B; acceptable for a digest. |
 | doc-qa | Ask questions over a folder of documents with page citations; summarise one document | query_docs, read_file | local-agent | Excellent. Designed to run fully offline. |
 | paper-notes | Turn a PDF or arXiv link into a fixed-template note (problem, method, data, results, limitations, relevance to ATM) | fetch_url, read_file, save_note | local-agent | Good. Single-document summarisation suits small models. |
-| task-runner | Multi-step tasks with tools: dataset first-look, scripts, GitHub or Jira via MCP | run_python, files, MCP client | claude | Weakest locally. Keep tool count small; expect to hand-hold an 8B model. |
-| dataset-firstlook | Profile a CSV or parquet: schema, nulls, distributions, leakage suspects, starter notebook | run_python, read_file | local-agent | Good, because most work is in the code it writes and runs. |
+| task-runner | Multi-step tasks with tools: files, scripts, GitHub (read-only) via MCP | read_file, list_dir, search_files, write_file, run_python, pip_install, github_* | local-agent (claude when available) | Weakest locally. Tool count kept at 15; expect to hand-hold an 8B model. |
+| dataset-firstlook | Profile a CSV or parquet: schema, nulls, distributions, leakage suspects, starter notebook; follow-ups in pandas | profile_dataset, run_python, read_file, list_dir | local-agent | Good: the profile is deterministic code and the model only interprets it or writes short pandas snippets. |
 
 Each agent is one file under `config/agents/`, for example:
 
@@ -306,7 +338,7 @@ Effort is for one person working part-time on it.
 | 0. Scaffold (done) | uv project, config loader, both providers, `ping` tool, run logs | `agentkit chat --profile local-agent` answers and calls `ping` (passed with qwen3:8b and llama3.2). Claude profile wired, untested without credentials. |
 | 1. doc-qa (done) | ingest, index, hybrid retrieval, rerank, cited answers, long-context mode, eval runner | Two arXiv ATM papers queryable offline with page citations; `agentkit evals run doc-qa` reports retrieval, keyword and citation rates per profile. |
 | 2. field-watcher (done) | source adapters, dedup, triage, digest writer, launchd job, deep-research command | First weekly digest lands in `digests/`; a second run reports no repeats. Both verified 2026-12-31. |
-| 3. task-runner and dataset-firstlook (3 to 5 days) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. |
+| 3. task-runner and dataset-firstlook (done) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. Both verified 2026-12-31 with qwen3:8b. |
 | 4. paper-notes and memory (2 days) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. |
 | 5. Evals, MCP server, UI (3 days) | model matrix report, MCP server exposing agents, optional Open WebUI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. |
 | Ongoing | Quarterly model refresh; Claude-off drill each release | Drill passes. |
