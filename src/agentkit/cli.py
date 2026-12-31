@@ -359,8 +359,17 @@ def doctor() -> None:
     else:
         console.print("[dim]info no document index yet: agentkit ingest <folder>[/dim]")
 
-    if not (root / "memory" / "profile.md").exists():
+    profile_file = root / "memory" / "profile.md"
+    if not profile_file.exists():
         warn("memory/profile.md missing; agents run without user profile")
+    else:
+        size = len(profile_file.read_text(encoding="utf-8", errors="replace"))
+        (warn if size > 4000 else good)(f"memory/profile.md: {size:,} chars, sent with every request")
+    from .notes import list_notes as _list_notes
+
+    n_notes = len(_list_notes(root))
+    if n_notes:
+        good(f"notes: {n_notes} under notes/ (agentkit notes index adds new ones to the search index)")
 
     # Field watcher
     from .watch.config import load_watch_config
@@ -1002,6 +1011,118 @@ def firstlook(
     )
     if res.narrative_error:
         err.print(f"[yellow]observations section failed: {res.narrative_error}[/yellow]")
+
+
+# ------------------------------------------------------------------ paper notes
+
+
+@app.command("paper-notes")
+def paper_notes(
+    source: str = typer.Argument(..., help="arXiv link or id, PDF or article URL, or a local .pdf/.md/.txt file"),
+    tags: str = typer.Option("", "--tags", help="Extra comma-separated tags"),
+    profile: str | None = typer.Option(None, "--profile", "-p"),
+    model: str | None = typer.Option(None, "--model"),
+    out: Path | None = typer.Option(None, "--out", help="Write the note here instead of notes/papers/<date>-<slug>.md"),
+    no_index: bool = typer.Option(False, "--no-index", help="Do not add the note to the document index"),
+    quiet: bool = typer.Option(False, "--quiet", "-q"),
+) -> None:
+    """Turn a paper into a structured note (problem, method, data, results, limitations, relevance) and index it."""
+    root = _bootstrap()
+    from .config import load_rag_config
+    from .tasks.papernotes import make_paper_note
+    from .watch.seen import SeenStore
+
+    try:
+        prof = resolve_profile(load_models(root), None, profile)
+        if model:
+            prof = replace(prof, model=model)
+        provider = make_provider(prof)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    store = SeenStore(root / load_rag_config(root).data_dir / "agentkit.sqlite")
+    log = RunLog(root, "paper-notes", prof.name)
+    log.write("request", source=source, tags=tags, index=not no_index)
+    try:
+        res = make_paper_note(
+            source, root, provider, memory_profile=load_memory_profile(root),
+            tags=[t.strip() for t in tags.split(",") if t.strip()], cache=store, index=not no_index, out=out,
+            on_progress=_progress_printer(quiet),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.write("error", error=f"{type(e).__name__}: {e}")
+        _fail(f"{type(e).__name__}: {e}")
+        return
+    finally:
+        store.close()
+    log.write(
+        "done", path=str(res.path), title=res.meta.title, tags=res.fields.get("tags"), chars=res.text_chars, trimmed=res.trimmed,
+        indexed=res.indexed.status if res.indexed else None, warnings=res.warnings, usage=res.usage.as_dict(), seconds=res.seconds,
+    )
+    console.print()
+    console.print(res.path.read_text(), markup=False, highlight=False)
+    idx = f"indexed ({res.indexed.n_chunks} chunks)" if res.indexed and res.indexed.status != "error" else "not indexed"
+    console.print(
+        f"[dim]model={prof.model} chars={res.text_chars:,}{' trimmed' if res.trimmed else ''} {idx} {res.seconds}s "
+        f"in={res.usage.input_tokens} out={res.usage.output_tokens} saved={res.path.relative_to(root)} log={log.path.relative_to(root)}[/dim]"
+    )
+    for w in res.warnings:
+        err.print(f"[yellow]{w}[/yellow]")
+
+
+notes_app = typer.Typer(help="Saved notes and paper notes under notes/.", no_args_is_help=True)
+app.add_typer(notes_app, name="notes")
+
+
+@notes_app.command("list")
+def notes_list(
+    limit: int = typer.Option(30, "--limit", "-n"),
+    since: str | None = typer.Option(None, "--since", help="YYYY-MM-DD or YYYY-MM"),
+    tag: str | None = typer.Option(None, "--tag"),
+) -> None:
+    """List notes, newest first."""
+    root = _bootstrap()
+    from .notes import list_notes
+
+    infos = list_notes(root, since=since, tag=tag)[:limit]
+    if not infos:
+        console.print("no notes yet: agentkit paper-notes <arxiv link>")
+        return
+    table = Table(title=f"Notes ({len(infos)})")
+    for col in ("date", "type", "title", "tags", "file"):
+        table.add_column(col)
+    for n in infos:
+        table.add_row(n.date, n.kind, n.title[:70], ", ".join(n.tags), str(n.path.relative_to(root)))
+    console.print(table)
+
+
+@notes_app.command("index")
+def notes_index(force: bool = typer.Option(False, "--force", help="Re-index unchanged notes too")) -> None:
+    """Add every note under notes/ to the document index (doc-qa can then find them)."""
+    root = _bootstrap()
+    from .notes import index_paths, notes_dir
+
+    folder = notes_dir(root)
+    if not folder.exists():
+        console.print("no notes folder yet")
+        return
+    results = index_paths(root, [folder], force=force)
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r.status] = counts.get(r.status, 0) + 1
+        if r.status == "error":
+            err.print(f"[red]{Path(r.path).name}: {r.error}[/red]")
+    console.print(f"[dim]{counts or 'nothing to index'}[/dim]")
+
+
+@app.command("remember")
+def remember_cmd(fact: str = typer.Argument(..., help="One short, durable fact about you or your work")) -> None:
+    """Append a fact to memory/profile.md, which every agent reads."""
+    root = _bootstrap()
+    from .tools.memory import remember_fact
+
+    added, path, size = remember_fact(root, fact)
+    console.print(f"{'remembered' if added else 'already there'} · {path.relative_to(root)} is {size:,} chars")
 
 
 # --------------------------------------------------------------------- sandbox

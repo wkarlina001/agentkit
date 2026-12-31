@@ -1,5 +1,5 @@
 """Built-in tools. Importing this package registers them in the default registry."""
 
-from . import basic, data, docs, feeds, files, notes, python_exec, scholarly, web  # noqa: F401
+from . import basic, data, docs, feeds, files, memory, notes, python_exec, scholarly, web  # noqa: F401
 
-__all__ = ["basic", "data", "docs", "feeds", "files", "notes", "python_exec", "scholarly", "web"]
+__all__ = ["basic", "data", "docs", "feeds", "files", "memory", "notes", "python_exec", "scholarly", "web"]

@@ -166,6 +166,32 @@ accepts the token the `gh` CLI already has (`secret_commands` runs
 short: every schema costs prompt tokens, and a local 8B model loses the plot
 beyond a dozen tools.
 
+## Notes and memory
+
+```bash
+uv run agentkit paper-notes https://arxiv.org/abs/2605.29543 --tags readback   # arXiv id, PDF/article URL or local file
+uv run agentkit notes list --since 2026-12 --tag atm
+uv run agentkit notes index                               # (re)index notes/ into the document store
+uv run agentkit ask "What did I read about readback monitoring?"   # doc-qa finds the note
+uv run agentkit chat --agent paper-notes -v               # "note this: <link>", "what did I read in December?"
+uv run agentkit remember "I prefer plots as PNG at 150 dpi"
+uv run agentkit chat --once "Remember that our ANSP data arrives as parquet"   # the assistant calls remember
+```
+
+`paper-notes` fetches metadata from the arXiv API and the PDF text (or the page,
+or a local `.pdf`/`.md`/`.txt`), trims long papers to the model's context
+(beginning and end kept), and has the model fill a fixed template under a JSON
+schema: one line, problem, method, data, results, limitations, relevance to
+your work, key terms, tags, and what it could not verify. The note lands in
+`notes/papers/<date>-<slug>.md` with frontmatter and is embedded into the same
+LanceDB index as your documents, so `ask`, `doc-qa` and `query_docs` find it.
+`save_note` (used by the field-watcher and paper-notes agents) indexes too.
+
+`remember` appends a dated bullet under `# Remembered` in `memory/profile.md`,
+which every agent receives in its system prompt; `forget` removes one. The tool
+asks before writing and warns when the profile grows past about 4,000
+characters, since every character is paid for on every call.
+
 ## Layout
 
 ```
@@ -174,18 +200,19 @@ config/sources.yaml       field-watcher topics and sources
 config/tools.yaml         sandbox interpreter, workspace, allowed file roots
 config/mcp.yaml           external MCP tool servers (GitHub by default)
 config/agents/*.yaml      one agent per file: prompt, tools, profile, max_steps, confirm rules
-memory/profile.md         injected into every system prompt
+memory/profile.md         injected into every system prompt; `remember` appends to it
 digests/                  weekly digests; digests/research/ holds research briefs
-notes/                    notes saved by the save_note tool
+notes/                    save_note output; notes/papers/ holds paper notes; all indexed for search
 reports/firstlook/        dataset reports and starter notebooks (gitignored)
 evals/doc-qa/             questions.yaml; reports land in evals/reports/
 scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh, launchd plist template
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
 src/agentkit/harness/     loop, tool registry, run logs
-src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, files, python_exec, data)
+src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, memory, files, python_exec, data)
 src/agentkit/sandbox.py   subprocess runner behind run_python
+src/agentkit/notes.py     note naming, frontmatter, listing, indexing
 src/agentkit/mcp/         MCP client (stdio + Streamable HTTP), config, registry bridge
-src/agentkit/tasks/       firstlook pipeline
+src/agentkit/tasks/       firstlook and papernotes pipelines
 src/agentkit/rag/         parse, chunk, embed, store, retrieve, rerank, answer, ingest
 src/agentkit/watch/       sources, items, seen, triage, digest, pipeline, research, fetch
 src/agentkit/evals/       eval runners

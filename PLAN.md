@@ -7,9 +7,11 @@ triage on qwen3:8b with thinking off, themed digest on qwen3:8b, `research` comm
 launchd installer). Phase 3 done (file tools with a path policy, Python sandbox, confirmation
 policy per agent, MCP client with stdio and Streamable HTTP transports bridged into the tool
 registry, GitHub read-only server, `firstlook` dataset pipeline, `task-runner` and
-`dataset-firstlook` agents; 95 unit tests). Ollama is the default; the user has no Anthropic
-API key, so the Anthropic adapter is untested against the live API. Code is on GitHub
-(private): https://github.com/wkarlina001/agentkit. Phases 4 and 5 not started.
+`dataset-firstlook` agents). Phase 4 done (paper notes from arXiv, URL or file under a JSON
+schema, notes indexed into the document store, `remember`/`forget` tools on the memory profile,
+`paper-notes` agent; 108 unit tests). Ollama is the default; the user has no Anthropic API key,
+so the Anthropic adapter is untested against the live API. Code is on GitHub (private):
+https://github.com/wkarlina001/agentkit. Phase 5 not started.
 
 ## 1. Goal and constraints
 
@@ -247,6 +249,16 @@ As built (Phase 3):
 - SQLite `seen` table for the watcher.
 - `notes/`: saved summaries and paper notes, indexed into LanceDB, so the document
   agent can answer "what did I read about X in November".
+- As built (Phase 4): `notes.py` (frontmatter, dated unique file names, listing with
+  date/tag/type filters, best-effort indexing through the RAG service), `tasks/papernotes.py`
+  (source resolution for arXiv ids and links, URLs and local files; arXiv API metadata; PDF or
+  page text through the cached fetcher; head-and-tail trimming sized from the provider's context
+  window; the note as JSON under a schema with a prose fallback; Markdown render with
+  frontmatter), `tools/notes.py` (`save_note` now indexes, `write_paper_note`, `list_notes`),
+  `tools/memory.py` (`remember` appends dated bullets under `# Remembered`, deduplicated, with a
+  size warning; `forget` removes them; both ask first). The `assistant` agent can remember and
+  forget; the `paper-notes` agent writes notes and recalls them through `list_notes` and
+  `query_docs`. Notes and papers share one index, so doc-qa needs no change.
 
 ## 5. The agents
 
@@ -254,7 +266,7 @@ As built (Phase 3):
 | --- | --- | --- | --- | --- |
 | field-watcher | Weekly digest on configured topics; on-demand deep research | search_web, fetch_url, arxiv, semantic_scholar, openalex, rss, hn, github, save_note | claude (triage on local-small) | Good for collect, dedup and triage. Synthesis quality drops on 8B; acceptable for a digest. |
 | doc-qa | Ask questions over a folder of documents with page citations; summarise one document | query_docs, read_file | local-agent | Excellent. Designed to run fully offline. |
-| paper-notes | Turn a PDF or arXiv link into a fixed-template note (problem, method, data, results, limitations, relevance to ATM) | fetch_url, read_file, save_note | local-agent | Good. Single-document summarisation suits small models. |
+| paper-notes | Turn a PDF or arXiv link into a fixed-template note (problem, method, data, results, limitations, relevance to ATM); recall what was read | write_paper_note, list_notes, query_docs, fetch_url, save_note | local-agent | Good. The note is a schema-constrained single call; long papers are trimmed to the context window. |
 | task-runner | Multi-step tasks with tools: files, scripts, GitHub (read-only) via MCP | read_file, list_dir, search_files, write_file, run_python, pip_install, github_* | local-agent (claude when available) | Weakest locally. Tool count kept at 15; expect to hand-hold an 8B model. |
 | dataset-firstlook | Profile a CSV or parquet: schema, nulls, distributions, leakage suspects, starter notebook; follow-ups in pandas | profile_dataset, run_python, read_file, list_dir | local-agent | Good: the profile is deterministic code and the model only interprets it or writes short pandas snippets. |
 
@@ -339,7 +351,7 @@ Effort is for one person working part-time on it.
 | 1. doc-qa (done) | ingest, index, hybrid retrieval, rerank, cited answers, long-context mode, eval runner | Two arXiv ATM papers queryable offline with page citations; `agentkit evals run doc-qa` reports retrieval, keyword and citation rates per profile. |
 | 2. field-watcher (done) | source adapters, dedup, triage, digest writer, launchd job, deep-research command | First weekly digest lands in `digests/`; a second run reports no repeats. Both verified 2026-12-31. |
 | 3. task-runner and dataset-firstlook (done) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. Both verified 2026-12-31 with qwen3:8b. |
-| 4. paper-notes and memory (2 days) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. |
+| 4. paper-notes and memory (done) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. Verified 2026-12-31 with qwen3:8b. |
 | 5. Evals, MCP server, UI (3 days) | model matrix report, MCP server exposing agents, optional Open WebUI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. |
 | Ongoing | Quarterly model refresh; Claude-off drill each release | Drill passes. |
 
