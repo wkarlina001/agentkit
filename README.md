@@ -16,8 +16,16 @@ bash scripts/ollama_setup.sh
 uv run agentkit doctor           # checks config, servers, models, index
 ```
 
-If Ollama was installed by the script it is started with a 16k context window.
-If you start it yourself, use `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`.
+Start Ollama with memory-safe settings on a 16 GB machine. Its defaults (4
+parallel slots, several models loaded) put qwen3:4b at 10 GB and the Mac into
+swap; one slot and one loaded model keep it at 4 to 7 GB:
+
+```bash
+OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 ollama serve
+```
+
+The setup script starts it that way. Close other memory-hungry apps before a
+digest run; `sysctl vm.swapusage` shows whether the machine is swapping.
 
 ## Chat with tools
 
@@ -54,18 +62,66 @@ If a single document fits the model's context, it is passed whole instead.
 The index lives in `data/lancedb/` (gitignored). Documents never leave the
 machine unless you select a cloud profile for the answering step.
 
+## Field watcher: weekly digest and deep research
+
+```bash
+uv run agentkit watch sources --probe    # fetch every source, show counts and failures
+uv run agentkit watch run                # collect → dedupe → triage → themes → digests/<date>.md
+uv run agentkit watch run --dry-run      # print the digest, mark nothing as seen
+uv run agentkit watch run --days 14 --limit 40 --no-synth   # quick, plain list
+uv run agentkit watch seen               # what earlier digests already covered
+uv run agentkit watch reset              # forget everything (next run repeats the window)
+
+uv run agentkit research "How are LLMs being used for air traffic control communications?"
+uv run agentkit chat --agent field-watcher -v        # interactive: search_web, search_arxiv, fetch_url...
+```
+
+`config/sources.yaml` lists the topics (with descriptions the triage model reads)
+and the sources: arXiv queries, OpenAlex, Semantic Scholar (needs `S2_API_KEY`),
+RSS feeds, Hacker News and GitHub searches. Every new item is deduped by DOI,
+arXiv id, URL or title, checked against the SQLite seen-table in `data/`, scored
+0 to 10 by the triage profile (qwen3:8b with thinking off, about 2.5 s per item;
+the reply is constrained to a JSON schema so small models cannot drift into
+prose) against your topics and `memory/profile.md`, and the keepers are grouped
+into themes by the default profile. Item citations inside theme summaries are
+checked; items the model did not place are listed under "Also new". The digest
+ends with a per-source report so a dead feed is visible. A second run on the
+same day reports "no new items".
+
+`research` is a fixed pipeline, not a free tool loop: the model writes 3 to 5
+search queries, DuckDuckGo (`ddgs`, no key) and arXiv are searched, the top
+pages are read (trafilatura for HTML, PyMuPDF for PDFs, cached a week), and the
+brief cites `[n]` sources with a "Confidence and gaps" section. Citations to
+sources that do not exist are dropped and reported. Briefs land in
+`digests/research/`.
+
+Weekly schedule on macOS (Monday 08:30 by default; Ollama must be running, for
+example via `brew services start ollama`):
+
+```bash
+scripts/install_launchd.sh                 # WEEKDAY=3 HOUR=9 MINUTE=0 scripts/install_launchd.sh
+launchctl kickstart -k gui/$(id -u)/com.agentkit.watch   # run it now
+scripts/install_launchd.sh --uninstall
+```
+
 ## Layout
 
 ```
 config/models.yaml        provider profiles, embeddings, reranker, rag settings
+config/sources.yaml       field-watcher topics and sources
 config/agents/*.yaml      one agent per file: prompt, tools, profile, max_steps
 memory/profile.md         injected into every system prompt
+digests/                  weekly digests; digests/research/ holds research briefs
+notes/                    notes saved by the save_note tool
 evals/doc-qa/             questions.yaml; reports land in evals/reports/
+scripts/                  ollama_setup.sh, install_launchd.sh, launchd plist template
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
 src/agentkit/harness/     loop, tool registry, run logs
-src/agentkit/tools/       tools as typed Python functions (basic, docs)
+src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes)
 src/agentkit/rag/         parse, chunk, embed, store, retrieve, rerank, answer, ingest
+src/agentkit/watch/       sources, items, seen, triage, digest, pipeline, research, fetch
 src/agentkit/evals/       eval runners
+data/                     LanceDB index, agentkit.sqlite seen-table and page cache (gitignored)
 runs/                     JSONL logs per run (gitignored)
 ```
 
@@ -101,7 +157,16 @@ To use Claude later: `ant auth login` (or `ANTHROPIC_API_KEY`), then
   reranker loader disables implicit tokens; if you also run fastembed yourself,
   set `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` or log out with `hf auth logout`.
 - Slow answers: qwen3 thinks before answering. Use `--model qwen3:4b` for drafts,
-  or set `reranker.backend: none` to skip reranking.
+  or set `reranker.backend: none` to skip reranking. For classification-style
+  work, `effort: none` on an `openai_compat` profile switches Qwen3 thinking off
+  (Ollama maps `reasoning_effort`); the `local-small` profile already does this.
+- Semantic Scholar `rate limited (HTTP 429)`: anonymous requests share one pool.
+  Request a free key at semanticscholar.org, put `S2_API_KEY=...` in `.env`, and
+  set `enabled: true` on that source. OpenAlex likewise accepts `OPENALEX_API_KEY`.
+- A feed shows `0 items` every week: run `agentkit watch sources --probe` and, if
+  it stays empty, check the feed by hand; some publishers leave stale feeds online.
+- Web search returns nothing: `ddgs` is occasionally rate limited; rerun, or use
+  `--no-web` to rely on arXiv alone.
 
 ## Tests
 

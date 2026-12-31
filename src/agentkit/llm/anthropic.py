@@ -42,6 +42,8 @@ class AnthropicProvider:
         messages: list[Message],
         tools: list[ToolSpec] | None = None,
         max_tokens: int | None = None,
+        effort: str | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> Response:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -54,8 +56,16 @@ class AnthropicProvider:
             # loop iteration re-reads the previous turns from cache.
             "cache_control": {"type": "ephemeral"},
         }
-        if self.profile.effort:
-            kwargs["output_config"] = {"effort": self.profile.effort}
+        chosen = effort or self.profile.effort
+        output_config: dict[str, Any] = {}
+        if chosen:
+            # Thinking cannot be switched off on current Claude models; "none" means "cheapest".
+            output_config["effort"] = "low" if chosen == "none" else chosen
+        if json_schema is not None:
+            # Structured outputs (untested here: no credentials on this machine).
+            output_config["format"] = {"type": "json_schema", "schema": json_schema}
+        if output_config:
+            kwargs["output_config"] = output_config
         if tools:
             kwargs["tools"] = [to_anthropic_tool(t) for t in tools]
 

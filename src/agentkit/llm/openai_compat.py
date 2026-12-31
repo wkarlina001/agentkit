@@ -11,7 +11,7 @@ import os
 import re
 from typing import Any
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 from ..config import ConfigError, ModelProfile
 from .base import Capabilities, Message, Response, ToolCall, ToolSpec, Usage
@@ -59,6 +59,8 @@ class OpenAICompatProvider:
         messages: list[Message],
         tools: list[ToolSpec] | None = None,
         max_tokens: int | None = None,
+        effort: str | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> Response:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -68,7 +70,25 @@ class OpenAICompatProvider:
         if tools and self.capabilities.native_tools:
             kwargs["tools"] = [to_openai_tool(t) for t in tools]
             kwargs["tool_choice"] = "auto"
-        resp = self.client.chat.completions.create(**kwargs)
+        # Only sent when configured: Ollama maps "none" to thinking off for Qwen3-style
+        # models, OpenAI reads low/medium/high; servers that reject the field get nothing.
+        reasoning = effort or self.profile.effort
+        if reasoning:
+            kwargs["reasoning_effort"] = reasoning
+        if json_schema is not None:
+            # Grammar-constrained output (Ollama, vLLM, OpenAI). Small models that would
+            # otherwise reason in prose produce clean JSON this way.
+            kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": json_schema.get("title", "reply"), "schema": json_schema},
+            }
+        try:
+            resp = self.client.chat.completions.create(**kwargs)
+        except BadRequestError:
+            if "response_format" not in kwargs:
+                raise
+            kwargs.pop("response_format")  # server without structured outputs: ask nicely instead
+            resp = self.client.chat.completions.create(**kwargs)
         return from_openai_response(resp)
 
 

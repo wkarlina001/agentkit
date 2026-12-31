@@ -14,6 +14,10 @@ dependencies = [
     "lancedb>=0.42.1",
     "pymupdf>=2.3",
     "numpy>=2.6.0",
+    "httpx>=0.29.0",
+    "feedparser>=6.0.14",
+    "trafilatura>=2.4.0",
+    "ddgs>=9.16.3",
 ]
 
 [project.scripts]

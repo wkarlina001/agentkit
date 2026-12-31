@@ -1,0 +1,94 @@
+# Field watcher: what to watch and where to look.
+# Run:   agentkit watch run            (weekly digest into digests/)
+#        agentkit watch sources --probe (check every source and count items)
+# Kinds: arxiv | semantic_scholar | openalex | rss | hn | github
+# Optional keys, read from .env: S2_API_KEY, OPENALEX_API_KEY, OPENALEX_MAILTO, GITHUB_TOKEN.
+
+lookback_days: 7          # collection window; the seen-table removes anything shown before
+min_score: 7              # triage score (0-10) needed to appear in the digest; qwen3:8b rates generously
+batch_size: 10            # items per triage call
+max_items: 25             # items synthesised into themes; the rest are listed below the cut
+triage_profile: local-agent   # relevance scoring; qwen3:8b with thinking off judges far better than qwen3:4b
+triage_effort: none       # none | low | medium | high; "none" switches Qwen3 thinking off (about 2.5 s per item)
+synth_effort: null        # effort for theme writing; null = the run profile's default
+digest_dir: digests
+
+topics:
+  - id: agentic-ai
+    name: Agentic AI and harness engineering
+    description: >-
+      How LLM agents are built and run in practice: agent loops and harnesses, tool use and
+      function calling, the Model Context Protocol (MCP), context and memory management,
+      multi-agent systems, evaluation and benchmarks for agents, reliability, safety and cost
+      of agents, coding agents, notable open-source frameworks and lab announcements.
+  - id: aviation-ai
+    name: AI in aviation and air traffic management
+    description: >-
+      Machine learning, LLMs and agents applied to air traffic management and control (ATM, ATC),
+      airspace and capacity, trajectory prediction, conflict detection and resolution, controller
+      workload and speech, flight operations and delays, urban air mobility and drones (UAM, UTM),
+      safety and certification of AI in aviation, digital towers, SESAR and NextGen research,
+      and data science at air navigation service providers and airlines.
+
+sources:
+  # ---- papers --------------------------------------------------------------
+  # arXiv query syntax: https://info.arxiv.org/help/api/user-manual.html#query_details
+  - kind: arxiv
+    topic: aviation-ai
+    name: arXiv aviation + AI
+    query: '(abs:"air traffic" OR abs:airspace OR abs:"urban air mobility" OR abs:aviation OR abs:aircraft OR abs:"flight delay") AND (abs:"language model" OR abs:"machine learning" OR abs:"reinforcement learning" OR abs:"deep learning" OR abs:agent OR abs:"neural network")'
+    max: 60
+  - kind: arxiv
+    topic: agentic-ai
+    name: arXiv agents
+    categories: [cs.AI, cs.MA, cs.SE, cs.CL]
+    query: 'ti:agent OR ti:agentic OR ti:agents OR abs:"tool use" OR abs:"agent harness" OR abs:"model context protocol" OR abs:"tool-calling"'
+    max: 80
+  - kind: openalex                 # matched on title and abstract, terms ANDed
+    topic: aviation-ai
+    name: OpenAlex ATM + AI
+    query: air traffic artificial intelligence
+    max: 25
+  - kind: openalex
+    topic: aviation-ai
+    name: OpenAlex ATC
+    query: air traffic control
+    max: 25
+  - kind: semantic_scholar
+    topic: aviation-ai
+    name: Semantic Scholar ATM + LLM
+    query: air traffic control large language model
+    max: 20
+    enabled: false        # anonymous access is rate limited; set S2_API_KEY in .env, then enable
+
+  # ---- aviation and ATM news ----------------------------------------------
+  # Probed 2026-12-31. EUROCONTROL's rss.xml stamps every entry with one old date and Aviation
+  # Week's feed stopped in 2025, so neither is listed; run `agentkit watch sources --probe` yearly.
+  - {kind: rss, topic: aviation-ai, name: SESAR JU, url: https://www.sesarju.eu/rss.xml, max: 30}
+  - {kind: rss, topic: aviation-ai, name: CANSO, url: https://canso.org/feed/, max: 30}
+  - {kind: rss, topic: aviation-ai, name: NATS blog, url: https://nats.aero/blog/feed/, max: 20}
+  - {kind: rss, topic: aviation-ai, name: SKYbrary, url: https://www.skybrary.aero/rss.xml, max: 30}
+  - {kind: rss, topic: aviation-ai, name: NASA Aeronautics, url: https://www.nasa.gov/aeronautics/feed/, max: 20}
+  - {kind: rss, topic: aviation-ai, name: FlightGlobal, url: https://www.flightglobal.com/rss, max: 40}
+  - {kind: rss, topic: aviation-ai, name: AeroTime, url: https://www.aerotime.aero/feed, max: 40}
+  - {kind: rss, topic: aviation-ai, name: The Air Current, url: https://theaircurrent.com/feed/, max: 20}
+
+  # ---- AI labs and practitioners -------------------------------------------
+  - {kind: rss, topic: agentic-ai, name: OpenAI news, url: https://openai.com/news/rss.xml, max: 20}
+  - {kind: rss, topic: agentic-ai, name: Google DeepMind blog, url: https://deepmind.google/blog/rss.xml, max: 20}
+  - {kind: rss, topic: agentic-ai, name: Google AI blog, url: https://blog.google/technology/ai/rss/, max: 20}
+  - {kind: rss, topic: agentic-ai, name: Google Research, url: https://research.google/blog/rss/, max: 20}
+  - {kind: rss, topic: agentic-ai, name: Microsoft Research, url: https://www.microsoft.com/en-us/research/feed/, max: 20}
+  - {kind: rss, topic: agentic-ai, name: Hugging Face blog, url: https://huggingface.co/blog/feed.xml, max: 20}
+  - {kind: rss, topic: agentic-ai, name: Simon Willison, url: https://simonwillison.net/atom/everything/, max: 40}
+  - {kind: rss, topic: agentic-ai, name: Latent Space, url: https://www.latent.space/feed, max: 15}
+  - {kind: rss, topic: agentic-ai, name: MIT News AI, url: https://news.mit.edu/rss/topic/artificial-intelligence2, max: 20}
+
+  # ---- community -----------------------------------------------------------
+  - {kind: hn, topic: agentic-ai, name: HN agents, query: "AI agents", max: 30, min_points: 30}
+  - {kind: hn, topic: agentic-ai, name: HN agent harness, query: "agent harness", max: 15, min_points: 5}
+  - {kind: hn, topic: agentic-ai, name: HN MCP, query: "MCP", max: 15, min_points: 20}
+  - {kind: hn, topic: aviation-ai, name: HN air traffic, query: "air traffic", max: 15, min_points: 5}
+  - {kind: github, topic: aviation-ai, name: GitHub ATC + AI, query: "air traffic control AI", max: 15}
+  - {kind: github, topic: aviation-ai, name: GitHub aviation LLM, query: "aviation LLM", max: 15}
+  - {kind: github, topic: agentic-ai, name: GitHub agent harness, query: "agent harness LLM", max: 15, min_stars: 20}

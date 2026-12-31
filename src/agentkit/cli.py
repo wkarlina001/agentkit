@@ -322,6 +322,32 @@ def doctor() -> None:
     if not (root / "memory" / "profile.md").exists():
         warn("memory/profile.md missing; agents run without user profile")
 
+    # Field watcher
+    from .watch.config import load_watch_config
+
+    try:
+        wcfg = load_watch_config(root)
+        enabled = wcfg.enabled_sources()
+        good(f"sources.yaml: {len(wcfg.topics)} topics, {len(enabled)} of {len(wcfg.sources)} sources enabled")
+        if wcfg.triage_profile and wcfg.triage_profile not in models.profiles:
+            bad(f"sources.yaml triage_profile '{wcfg.triage_profile}' is not in models.yaml")
+    except ConfigError as e:
+        bad(f"sources.yaml: {e}")
+    for mod in ("ddgs", "feedparser", "trafilatura", "httpx"):
+        try:
+            __import__(mod)
+        except ImportError:
+            bad(f"missing dependency {mod}: run `uv sync`")
+    seen_db = root / rag.data_dir / "agentkit.sqlite"
+    if seen_db.exists():
+        from .watch.seen import SeenStore
+
+        store = SeenStore(seen_db)
+        good(f"watcher: {store.count()} items seen across {len(store.digests())} digests, {store.cache_count()} cached pages")
+        store.close()
+    else:
+        console.print("[dim]info watcher has not run yet: agentkit watch run[/dim]")
+
     raise typer.Exit(code=0 if ok else 1)
 
 
@@ -608,6 +634,225 @@ def evals_run(
         f"citations={summary['citation_pass_rate']} mean={summary['mean_seconds']}s[/bold]"
     )
     console.print(f"[dim]report: {report.relative_to(root)}[/dim]")
+
+
+# ----------------------------------------------------------------------- watch
+
+watch_app = typer.Typer(help="Field watcher: collect new work on your topics, triage it, write a digest.", no_args_is_help=True)
+app.add_typer(watch_app, name="watch")
+
+
+def _progress_printer(quiet: bool):  # noqa: ANN202
+    def say(stage: str, msg: str) -> None:
+        if not quiet:
+            console.print(f"[dim]{stage:>8}[/dim] {msg}")
+
+    return say
+
+
+@watch_app.command("run")
+def watch_run(
+    profile: str | None = typer.Option(None, "--profile", "-p", help="Model profile for theme writing (default: models.yaml default)"),
+    triage_profile: str | None = typer.Option(None, "--triage-profile", help="Model profile for relevance scoring (default: sources.yaml)"),
+    days: int | None = typer.Option(None, "--days", help="Lookback window in days (default: sources.yaml lookback_days)"),
+    limit: int | None = typer.Option(None, "--limit", help="Only process the newest N new items (quick test)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print the digest; write nothing, mark nothing seen"),
+    no_triage: bool = typer.Option(False, "--no-triage", help="Skip relevance scoring; keep every new item"),
+    no_synth: bool = typer.Option(False, "--no-synth", help="Skip theme writing; plain list"),
+    out: Path | None = typer.Option(None, "--out", help="Write the digest to this path instead of digests/<date>.md"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Only print the summary line"),
+) -> None:
+    """Collect, dedupe, triage and summarise new items into digests/YYYY-MM-DD.md."""
+    root = _bootstrap()
+    from .watch.config import load_watch_config
+    from .watch.pipeline import run_watch
+    from .watch.seen import SeenStore
+
+    try:
+        cfg = load_watch_config(root)
+        models = load_models(root)
+        prof = resolve_profile(models, None, profile)
+        tri = resolve_profile(models, cfg.triage_profile or prof.name, triage_profile)
+        provider = None if no_synth else make_provider(prof)
+        triage_provider = None if no_triage else (provider if tri.name == prof.name and provider else make_provider(tri))
+    except ConfigError as e:
+        _fail(str(e))
+        return
+
+    from .config import load_rag_config
+
+    store = SeenStore(root / load_rag_config(root).data_dir / "agentkit.sqlite")
+    log = RunLog(root, "field-watcher", prof.name)
+    log.write("request", days=days, limit=limit, dry_run=dry_run, triage_profile=tri.name, no_triage=no_triage, no_synth=no_synth)
+    if not quiet:
+        console.print(f"[dim]synthesis={prof.name} ({prof.model}) triage={'off' if no_triage else f'{tri.name} ({tri.model}, effort {cfg.triage_effort})'}[/dim]")
+    try:
+        res = run_watch(
+            root, cfg, store,
+            provider=provider, triage_provider=triage_provider,
+            profile_text=load_memory_profile(root), days=days, limit=limit, dry_run=dry_run,
+            no_triage=no_triage, no_synth=no_synth, out=out, model_label=prof.model,
+            on_progress=_progress_printer(quiet), log=log.write,
+        )
+    except Exception as e:  # noqa: BLE001 - surface the failure, keep the log
+        log.write("error", error=f"{type(e).__name__}: {e}")
+        _fail(f"{type(e).__name__}: {e}")
+        return
+    finally:
+        store.close()
+    log.write("done", path=str(res.path) if res.path else None, new=res.new, kept=res.kept, themes=len(res.themes),
+              usage=res.usage.as_dict(), seconds=round(res.seconds, 1), errors=res.errors)
+    if dry_run:
+        console.print()
+        console.print(res.markdown, markup=False, highlight=False)
+    for e in res.errors:
+        console.print(f"[yellow]warning: {e}[/yellow]")
+    if res.new == 0:
+        console.print(f"[bold]no new items[/bold] ({res.collected} collected, {res.already_seen} already seen) · {res.seconds:.0f}s")
+        return
+    where = f" → {res.path.relative_to(root)}" if res.path else " (not written)"
+    console.print(
+        f"[bold]{res.new} new → {res.kept} kept → {len(res.themes)} themes[/bold]{where} · "
+        f"{res.seconds:.0f}s · in={res.usage.input_tokens} out={res.usage.output_tokens} · log={log.path.relative_to(root)}"
+    )
+
+
+@watch_app.command("sources")
+def watch_sources(
+    probe: bool = typer.Option(False, "--probe", help="Fetch every enabled source now and count items"),
+    days: int | None = typer.Option(None, "--days"),
+) -> None:
+    """List the configured sources; with --probe, fetch each one and show counts and errors."""
+    root = _bootstrap()
+    from .watch.config import load_watch_config
+    from .watch.sources import collect, since_datetime
+
+    try:
+        cfg = load_watch_config(root)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    reports = {}
+    if probe:
+        since = since_datetime(days or cfg.lookback_days)
+        console.print(f"[dim]probing {len(cfg.enabled_sources())} sources since {since.date().isoformat()}[/dim]")
+        _, reps = collect(cfg.enabled_sources(), since, on_progress=lambda r: console.print(
+            f"[dim]  {r.spec.label()}: {'failed ' + r.error if r.error else str(r.count) + ' items'} ({r.seconds:.1f}s)[/dim]"))
+        reports = {id(r.spec): r for r in reps}
+    table = Table(title=f"Sources ({len(cfg.topics)} topics: {', '.join(cfg.topic_ids())})")
+    cols = ["kind", "name", "topic", "query / url", "max", "on"] + (["items", "status"] if probe else [])
+    for c in cols:
+        table.add_column(c)
+    for s in cfg.sources:
+        row = [s.kind, s.name, s.topic, (s.query or s.url)[:60], str(s.max), "yes" if s.enabled else "[dim]no[/dim]"]
+        if probe:
+            r = reports.get(id(s))
+            if r is None:
+                row += ["", "[dim]disabled[/dim]"]
+            elif r.error:
+                row += ["", f"[red]{r.error[:50]}[/red]"]
+            else:
+                row += [str(r.count), f"[green]ok[/green] {r.seconds:.1f}s"]
+        table.add_row(*row)
+    console.print(table)
+
+
+@watch_app.command("seen")
+def watch_seen(limit: int = typer.Option(20, "--limit", "-n")) -> None:
+    """Show items already included in digests."""
+    root = _bootstrap()
+    from .config import load_rag_config
+    from .watch.seen import SeenStore
+
+    path = root / load_rag_config(root).data_dir / "agentkit.sqlite"
+    if not path.exists():
+        console.print("the watcher has not run yet")
+        return
+    store = SeenStore(path)
+    rows = store.recent(limit)
+    table = Table(title=f"Seen items ({store.count()} total)")
+    for c in ("first seen", "digest", "source", "score", "title"):
+        table.add_column(c)
+    for r in rows:
+        table.add_row(r["first_seen"][:16], r["digest"], r["source"], "" if r["score"] is None else str(r["score"]), r["title"][:70])
+    console.print(table)
+    store.close()
+
+
+@watch_app.command("reset")
+def watch_reset(yes: bool = typer.Option(False, "--yes", "-y", help="Do not ask")) -> None:
+    """Forget every seen item, so the next run reports everything in the window again."""
+    root = _bootstrap()
+    from .config import load_rag_config
+    from .watch.seen import SeenStore
+
+    path = root / load_rag_config(root).data_dir / "agentkit.sqlite"
+    if not path.exists():
+        console.print("nothing to reset")
+        return
+    store = SeenStore(path)
+    n = store.count()
+    if not yes and not typer.confirm(f"Forget {n} seen items?", default=False):
+        store.close()
+        return
+    store.clear()
+    store.close()
+    console.print(f"forgot {n} items")
+
+
+# -------------------------------------------------------------------- research
+
+
+@app.command()
+def research(
+    question: str = typer.Argument(..., help="The question to research"),
+    profile: str | None = typer.Option(None, "--profile", "-p"),
+    model: str | None = typer.Option(None, "--model"),
+    max_sources: int = typer.Option(8, "--max-sources", help="Pages and papers to read"),
+    no_web: bool = typer.Option(False, "--no-web", help="Skip web search"),
+    no_arxiv: bool = typer.Option(False, "--no-arxiv", help="Skip arXiv"),
+    out: Path | None = typer.Option(None, "--out", help="Save the brief here (default digests/research/<date>-<slug>.md)"),
+    no_save: bool = typer.Option(False, "--no-save", help="Print only; do not save a file"),
+    quiet: bool = typer.Option(False, "--quiet", "-q"),
+) -> None:
+    """Deep research: plan queries, search the web and arXiv, read sources, write a cited brief."""
+    root = _bootstrap()
+    from .config import load_rag_config
+    from .watch.research import deep_research
+    from .watch.seen import SeenStore
+
+    try:
+        prof = resolve_profile(load_models(root), None, profile)
+        if model:
+            prof = replace(prof, model=model)
+        provider = make_provider(prof)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    store = SeenStore(root / load_rag_config(root).data_dir / "agentkit.sqlite")
+    log = RunLog(root, "research", prof.name)
+    log.write("request", question=question, max_sources=max_sources, web=not no_web, arxiv=not no_arxiv)
+    try:
+        res = deep_research(
+            question, provider, root=root, profile_text=load_memory_profile(root),
+            max_sources=max_sources, use_web=not no_web, use_arxiv=not no_arxiv,
+            cache=store, out=out, save=not no_save, on_progress=_progress_printer(quiet),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.write("error", error=f"{type(e).__name__}: {e}")
+        _fail(f"{type(e).__name__}: {e}")
+        return
+    finally:
+        store.close()
+    log.write("done", queries=res.queries, sources=[s.url for s in res.sources], cited=res.cited, dropped=res.dropped,
+              usage=res.usage.as_dict(), seconds=round(res.seconds, 1), path=str(res.path) if res.path else None)
+    console.print()
+    console.print(res.markdown(), markup=False, highlight=False)
+    console.print(
+        f"[dim]model={prof.model} sources={len(res.sources)} cited={len(res.cited)} dropped={res.dropped} "
+        f"in={res.usage.input_tokens} out={res.usage.output_tokens} {res.seconds:.0f}s"
+        + (f" saved={res.path.relative_to(root)}" if res.path else "") + f" log={log.path.relative_to(root)}[/dim]"
+    )
 
 
 if __name__ == "__main__":

@@ -104,4 +104,6 @@ class Provider(Protocol):
         messages: list[Message],
         tools: list[ToolSpec] | None = None,
         max_tokens: int | None = None,
+        effort: str | None = None,  # none | low | medium | high; overrides the profile for one call
+        json_schema: dict[str, Any] | None = None,  # constrain the reply to this JSON schema when the server can
     ) -> Response: ...

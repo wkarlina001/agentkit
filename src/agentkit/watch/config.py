@@ -1,0 +1,102 @@
+"""Loader for config/sources.yaml: topics to watch and the sources to collect from."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from ..config import ConfigError, expand_env
+
+KINDS = ("arxiv", "semantic_scholar", "openalex", "rss", "hn", "github")
+
+
+@dataclass
+class Topic:
+    id: str
+    name: str
+    description: str = ""
+
+
+@dataclass
+class SourceSpec:
+    kind: str
+    topic: str = ""
+    name: str = ""
+    query: str = ""
+    url: str = ""
+    categories: list[str] = field(default_factory=list)
+    max: int = 30
+    enabled: bool = True
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def label(self) -> str:
+        return self.name or f"{self.kind}: {self.query or self.url}"
+
+
+@dataclass
+class WatchConfig:
+    lookback_days: int = 7
+    min_score: int = 6
+    batch_size: int = 10
+    max_items: int = 25
+    triage_profile: str | None = None
+    triage_effort: str | None = "none"
+    synth_effort: str | None = None
+    digest_dir: str = "digests"
+    topics: list[Topic] = field(default_factory=list)
+    sources: list[SourceSpec] = field(default_factory=list)
+
+    def topic_ids(self) -> list[str]:
+        return [t.id for t in self.topics]
+
+    def enabled_sources(self) -> list[SourceSpec]:
+        return [s for s in self.sources if s.enabled]
+
+
+def _pick(raw: dict[str, Any], cls: type) -> dict[str, Any]:
+    names = {f.name for f in fields(cls)}
+    return {k: v for k, v in raw.items() if k in names}
+
+
+def parse_watch_config(raw: dict[str, Any]) -> WatchConfig:
+    topics = [Topic(**_pick(t, Topic)) for t in raw.get("topics") or []]
+    for t in topics:
+        if not t.id or not t.name:
+            raise ConfigError("every topic needs 'id' and 'name'")
+    ids = {t.id for t in topics}
+
+    sources: list[SourceSpec] = []
+    for i, s in enumerate(raw.get("sources") or []):
+        if not isinstance(s, dict) or "kind" not in s:
+            raise ConfigError(f"source #{i + 1} needs a 'kind' ({', '.join(KINDS)})")
+        if s["kind"] not in KINDS:
+            raise ConfigError(f"source #{i + 1}: unknown kind '{s['kind']}' (known: {', '.join(KINDS)})")
+        known = _pick(s, SourceSpec)
+        known["extra"] = {k: v for k, v in s.items() if k not in known}
+        spec = SourceSpec(**known)
+        if spec.kind == "rss" and not spec.url:
+            raise ConfigError(f"rss source '{spec.label()}' needs a url")
+        if spec.kind != "rss" and not spec.query:
+            raise ConfigError(f"{spec.kind} source '{spec.label()}' needs a query")
+        if spec.topic and spec.topic not in ids:
+            raise ConfigError(f"source '{spec.label()}' names unknown topic '{spec.topic}'")
+        sources.append(spec)
+
+    top = {k: v for k, v in raw.items() if k not in ("topics", "sources")}
+    cfg = WatchConfig(**_pick(top, WatchConfig), topics=topics, sources=sources)
+    if cfg.triage_effort in ("", "null"):
+        cfg.triage_effort = None
+    return cfg
+
+
+def load_watch_config(root: Path) -> WatchConfig:
+    path = root / "config" / "sources.yaml"
+    if not path.exists():
+        raise ConfigError(f"missing {path}")
+    raw = expand_env(yaml.safe_load(path.read_text()) or {})
+    if not isinstance(raw, dict):
+        raise ConfigError("config/sources.yaml must be a mapping")
+    return parse_watch_config(raw)

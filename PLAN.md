@@ -2,8 +2,11 @@
 
 Status: 2026-12-31. Phase 0 done (harness, two adapters, CLI; qwen3:8b smoke test
 passed). Phase 1 done (ingest, hybrid retrieval, rerank, cited answers, whole-document
-mode, eval runner; 38 unit tests). Ollama is the default; the user has no Anthropic API
-key, so the Anthropic adapter is untested against the live API. Phases 2 to 5 not started.
+mode, eval runner). Phase 2 done (six source adapters, SQLite seen-table, schema-constrained
+triage on qwen3:8b with thinking off, themed digest on qwen3:8b, `research` command,
+launchd installer; 65 unit tests). Ollama is the default; the user has no Anthropic API key, so
+the Anthropic adapter is untested against the live API. Code is on GitHub (private):
+https://github.com/wkarlina001/agentkit. Phases 3 to 5 not started.
 
 ## 1. Goal and constraints
 
@@ -185,6 +188,25 @@ Claude Code, Claude Desktop, Cursor or Open WebUI can call the agents today.
 - On-demand deep research: a question is decomposed into sub-questions, each searched
   and fetched, then synthesised with inline citations and a "confidence and gaps" section.
 - Cost: with Claude, a weekly digest is typically cents to a few dollars. Local: free, slower.
+- As built (Phase 2): `src/agentkit/watch/` holds `sources.py` (arXiv API, Semantic Scholar,
+  OpenAlex, RSS/Atom via feedparser, Hacker News Algolia, GitHub search; parsers separated
+  from fetching), `items.py` (dedupe keys: DOI > arXiv id > normalised URL > title hash),
+  `seen.py` (SQLite seen-table plus a page cache), `triage.py` (batched 0-10 scoring, JSON
+  parsed leniently, unparseable batches split once), `digest.py` (themes as JSON, item
+  citations checked, Markdown render), `pipeline.py`, `research.py` (plan queries → ddgs web
+  search + arXiv → trafilatura/PyMuPDF page text → cited brief with a gaps section), and
+  `fetch.py`. Semantic Scholar is configured but disabled: anonymous calls are rate limited.
+- Speed trick that matters locally: Ollama's OpenAI endpoint accepts `reasoning_effort`,
+  and `"none"` switches Qwen3 thinking off (a trivial reply drops from 11 s to 0.2 s). The
+  `effort` profile key maps to it. Two lessons from the first run: qwen3:4b with thinking
+  off reasons in prose instead and never reaches the JSON, so triage replies are now
+  constrained with a JSON schema (`response_format: json_schema`, with a fallback when a
+  server rejects it); and 4b's judgement was poor (score 8 for an irrelevant paper), so
+  triage defaults to qwen3:8b with thinking off, about 2.5 s per item, same model as the
+  synthesis step so nothing is swapped in and out of memory.
+- Memory: Ollama's defaults (4 parallel slots, several loaded models) put qwen3:4b at 10 GB
+  and the 16 GB laptop into 17 GB of swap during the first run. The setup script now starts
+  Ollama with `OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1`.
 
 ### 4.6 Memory
 
@@ -283,7 +305,7 @@ Effort is for one person working part-time on it.
 | --- | --- | --- |
 | 0. Scaffold (done) | uv project, config loader, both providers, `ping` tool, run logs | `agentkit chat --profile local-agent` answers and calls `ping` (passed with qwen3:8b and llama3.2). Claude profile wired, untested without credentials. |
 | 1. doc-qa (done) | ingest, index, hybrid retrieval, rerank, cited answers, long-context mode, eval runner | Two arXiv ATM papers queryable offline with page citations; `agentkit evals run doc-qa` reports retrieval, keyword and citation rates per profile. |
-| 2. field-watcher (3 to 5 days) | source adapters, dedup, triage, digest writer, launchd job, deep-research command | First weekly digest lands in `digests/`; a second run reports no repeats. |
+| 2. field-watcher (done) | source adapters, dedup, triage, digest writer, launchd job, deep-research command | First weekly digest lands in `digests/`; a second run reports no repeats. Both verified 2026-12-31. |
 | 3. task-runner and dataset-firstlook (3 to 5 days) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. |
 | 4. paper-notes and memory (2 days) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. |
 | 5. Evals, MCP server, UI (3 days) | model matrix report, MCP server exposing agents, optional Open WebUI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. |

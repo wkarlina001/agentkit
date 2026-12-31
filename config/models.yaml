@@ -1,6 +1,9 @@
 # Model profiles. An agent names one of these; `--profile` or AGENT_PROVIDER overrides it.
 # provider: anthropic | openai_compat
 # Strings may use ${VAR} or ${VAR:-default} for environment substitution.
+# effort: anthropic -> output_config.effort (low|medium|high); openai_compat -> reasoning_effort,
+#         which Ollama maps to thinking depth for Qwen3-style models ("none" switches it off).
+#         Leave unset for servers that reject unknown fields.
 
 default_profile: local-agent
 
@@ -33,11 +36,12 @@ profiles:
     max_tokens: 4096
     context_window: 16384
 
-  local-small:
+  local-small:                  # triage and extraction; thinking off for speed
     provider: openai_compat
     base_url: ${OLLAMA_BASE_URL:-http://localhost:11434/v1}
     model: qwen3:4b
     native_tools: true
+    effort: none
     max_tokens: 2048
     context_window: 16384
 
