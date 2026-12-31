@@ -1,0 +1,47 @@
+# doc-qa eval set. Written against the two arXiv papers in data/raw:
+#   arxiv-2504.03652v1.pdf  A Modern Approach to Real-Time Air Traffic Management System
+#   arxiv-2308.06411v1.pdf  Dialogue Possibilities between a Human Supervisor and UAM ATM
+# Fields: q, expect_doc (substring of title/filename), expect_pages (any), keywords, min_keywords.
+k: 6
+questions:
+  - q: "Which technologies does the real-time air traffic management pipeline use for ingestion, processing, storage and visualisation?"
+    expect_doc: "2504"
+    expect_pages: [1]
+    keywords: ["Kafka", "Spark", "Elasticsearch", "Kibana"]
+    min_keywords: 3
+
+  - q: "What is a vertiport in the UAM airway graph model?"
+    expect_doc: "2308"
+    expect_pages: [2]
+    keywords: ["vertical airport", "node", "vertiport"]
+    min_keywords: 2
+
+  - q: "Which programming approach is used to implement the UAM detour management method?"
+    expect_doc: "2308"
+    expect_pages: [1]
+    keywords: ["Answer Set Programming", "non-monotonic", "knowledge representation"]
+    min_keywords: 1
+
+  - q: "What data sources does real-time air traffic analysis rely on, according to the literature review?"
+    expect_doc: "2504"
+    expect_pages: [2]
+    keywords: ["ADS-B", "flight plan", "weather"]
+    min_keywords: 2
+
+  - q: "By what year does the Korean UAM Concept of Operations expect a transition to fully autonomous operations?"
+    expect_doc: "2308"
+    expect_pages: [1]
+    keywords: ["2035"]
+    min_keywords: 1
+
+  - q: "How many phases does the conversation between the human manager and the UATM system have?"
+    expect_doc: "2308"
+    expect_pages: [1]
+    keywords: ["two-phase", "two phases", "two"]
+    min_keywords: 1
+
+  # Not answerable from the corpus: the model must say so instead of inventing a value.
+  # No expect_doc/expect_pages, so retrieval is unscored and zero citations is a pass.
+  - q: "What is the wake turbulence separation minimum behind a heavy aircraft?"
+    keywords: ["not contain", "do not", "does not", "not answer", "no information", "not provide", "not mention"]
+    min_keywords: 1

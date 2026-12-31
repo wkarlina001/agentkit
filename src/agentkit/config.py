@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -185,6 +185,54 @@ def load_agent(root: Path, name: str) -> AgentConfig:
         tools=list(raw.get("tools") or []),
         max_steps=int(raw.get("max_steps", 8)),
         use_memory=bool(raw.get("use_memory", True)),
+    )
+
+
+# --------------------------------------------------------------------------- rag
+
+
+@dataclass
+class EmbeddingsConfig:
+    backend: str = "openai_compat"  # openai_compat | sentence_transformers
+    model: str = "bge-m3"
+    base_url: str | None = None
+    api_key_env: str | None = None
+    batch_size: int = 32
+
+
+@dataclass
+class RerankerConfig:
+    backend: str = "none"  # fastembed | none
+    model: str = ""
+
+
+@dataclass
+class RagConfig:
+    data_dir: str = "data"
+    chunk_chars: int = 1800
+    chunk_overlap_paragraphs: int = 1
+    candidates: int = 24
+    top_k: int = 6
+    whole_doc_fraction: float = 0.6
+    embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    reranker: RerankerConfig = field(default_factory=RerankerConfig)
+
+
+def _pick(raw: dict[str, Any], cls: type) -> dict[str, Any]:
+    names = {f.name for f in fields(cls)}
+    return {k: v for k, v in raw.items() if k in names}
+
+
+def load_rag_config(root: Path) -> RagConfig:
+    path = root / "config" / "models.yaml"
+    raw = expand_env(yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+    rag_raw = dict(raw.get("rag") or {})
+    rag_raw.pop("embeddings", None)
+    rag_raw.pop("reranker", None)
+    return RagConfig(
+        **_pick(rag_raw, RagConfig),
+        embeddings=EmbeddingsConfig(**_pick(raw.get("embeddings") or {}, EmbeddingsConfig)),
+        reranker=RerankerConfig(**_pick(raw.get("reranker") or {}, RerankerConfig)),
     )
 
 

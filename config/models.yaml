@@ -2,7 +2,7 @@
 # provider: anthropic | openai_compat
 # Strings may use ${VAR} or ${VAR:-default} for environment substitution.
 
-default_profile: claude
+default_profile: local-agent
 
 profiles:
   claude:
@@ -49,3 +49,22 @@ profiles:
     native_tools: true
     max_tokens: 4096
     context_window: 32768
+
+# Document pipeline (agentkit ingest / search / ask). Everything below runs locally.
+embeddings:
+  backend: openai_compat          # openai_compat (Ollama & co) | sentence_transformers
+  base_url: ${OLLAMA_BASE_URL:-http://localhost:11434/v1}
+  model: bge-m3                   # ollama pull bge-m3
+  batch_size: 32
+
+reranker:
+  backend: fastembed              # fastembed (ONNX, uv sync --extra rerank) | none
+  model: BAAI/bge-reranker-v2-m3-int8
+
+rag:
+  data_dir: data                  # index lives in <data_dir>/lancedb, gitignored
+  chunk_chars: 1800
+  chunk_overlap_paragraphs: 1
+  candidates: 24                  # fused candidates before reranking
+  top_k: 6                        # passages given to the model
+  whole_doc_fraction: 0.6         # pass a whole document when it fits this share of the context

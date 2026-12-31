@@ -1,6 +1,6 @@
 name: assistant
 description: General-purpose chat agent, used for smoke tests and quick questions.
-profile: claude
+profile: local-agent
 tools: [ping, now]
 max_steps: 8
 use_memory: true

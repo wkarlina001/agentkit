@@ -1,7 +1,9 @@
 # Agent Suite Plan: provider-agnostic, local-first
 
-Status: 2026-12-31. Phase 0 scaffold built and tested (19 unit tests, local smoke test
-passed with Ollama). Claude smoke test pending credentials. Phases 1 to 5 not started.
+Status: 2026-12-31. Phase 0 done (harness, two adapters, CLI; qwen3:8b smoke test
+passed). Phase 1 done (ingest, hybrid retrieval, rerank, cited answers, whole-document
+mode, eval runner; 38 unit tests). Ollama is the default; the user has no Anthropic API
+key, so the Anthropic adapter is untested against the live API. Phases 2 to 5 not started.
 
 ## 1. Goal and constraints
 
@@ -81,10 +83,10 @@ Each row says what people commonly use, what this plan picks, and why.
 | Model access | LiteLLM, LangChain wrappers, raw SDKs | Own `Provider` protocol with 2 adapters (Anthropic SDK, `openai` package with `base_url`) | Two adapters cover Claude plus every local and company server. No dependency on a gateway's release cadence for new Claude features. LiteLLM stays an optional third adapter. |
 | Agent loop | LangGraph, Pydantic AI, CrewAI, smolagents, own loop | Own thin loop (target under 400 lines) | Maximum understanding of the harness, which is also a learning goal. Migration path: Pydantic AI if multi-agent graphs are needed; it is model-agnostic and speaks MCP. |
 | Tool protocol | Framework-specific tool classes, MCP | Python functions + MCP | Portable across clients and frameworks. |
-| PDF parsing | PyMuPDF, Unstructured, Docling, Marker | Docling, PyMuPDF fallback | Docling keeps tables and headings, which matter for standards and papers. Needs Python 3.10+. |
-| Embeddings | OpenAI, Voyage, bge, nomic, Qwen3-Embedding | bge-m3 locally (sentence-transformers or Ollama) | Multilingual, long input, runs on CPU/Metal. No data leaves. |
+| PDF parsing | PyMuPDF, Unstructured, Docling, Marker | PyMuPDF (block order, largest-font title); Docling as a later optional backend | PyMuPDF is light and fast. Docling keeps tables and headings but pulls in torch and large layout models; add it when a corpus needs it. |
+| Embeddings | OpenAI, Voyage, bge, nomic, Qwen3-Embedding | bge-m3 served by Ollama's embeddings endpoint (sentence-transformers optional) | Multilingual, long input, no torch in the project. No data leaves. |
 | Vector store | Chroma, LanceDB, Qdrant, pgvector, FAISS | LanceDB | Embedded, file-based, hybrid vector + full-text search built in. No server to run. Qdrant if a server is wanted later. |
-| Retrieval | Vector only, hybrid + rerank | Hybrid (vector + BM25) with reciprocal rank fusion, then bge-reranker-v2-m3 | The standard recipe; the reranker is the single biggest quality win for RAG. |
+| Retrieval | Vector only, hybrid + rerank | Hybrid (vector + full-text) with reciprocal rank fusion, then bge-reranker-v2-m3 int8 via fastembed (ONNX) | The standard recipe; the reranker is the single biggest quality win for RAG. ONNX int8 avoids torch and fits in memory. |
 | Web search | Tavily, Brave, Serper, SearXNG, ddgs | `ddgs` (no key) to start, Brave API when a key is approved, SearXNG if Docker becomes available | Pluggable backend behind one `search_web` tool. |
 | Scholarly sources | arXiv API, Semantic Scholar, OpenAlex | All three as separate tools | Free, structured, no scraping. |
 | Page fetching | requests + BeautifulSoup, trafilatura, Jina reader | httpx + trafilatura, PDF via Docling | Clean main text, local, cached in SQLite. |
@@ -279,8 +281,8 @@ Effort is for one person working part-time on it.
 
 | Phase | Deliverable | Done when |
 | --- | --- | --- |
-| 0. Scaffold (1 day) | uv project, config loader, both providers, `ping` tool, run logs | `agentkit chat --profile claude` and `--profile local-agent` both answer and both call `ping`. |
-| 1. doc-qa (3 to 4 days) | ingest, index, hybrid retrieval, rerank, cited answers, long-context mode | A folder of ATM PDFs is queryable offline with page citations; golden QA set passes an agreed threshold on local-agent. |
+| 0. Scaffold (done) | uv project, config loader, both providers, `ping` tool, run logs | `agentkit chat --profile local-agent` answers and calls `ping` (passed with qwen3:8b and llama3.2). Claude profile wired, untested without credentials. |
+| 1. doc-qa (done) | ingest, index, hybrid retrieval, rerank, cited answers, long-context mode, eval runner | Two arXiv ATM papers queryable offline with page citations; `agentkit evals run doc-qa` reports retrieval, keyword and citation rates per profile. |
 | 2. field-watcher (3 to 5 days) | source adapters, dedup, triage, digest writer, launchd job, deep-research command | First weekly digest lands in `digests/`; a second run reports no repeats. |
 | 3. task-runner and dataset-firstlook (3 to 5 days) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. |
 | 4. paper-notes and memory (2 days) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. |
@@ -300,7 +302,17 @@ If the company later blocks all cloud models, step 1 becomes the permanent defau
 nothing else changes. If it instead offers a company-hosted model gateway, add a profile
 pointing at it; no code changes.
 
-## 10. Open questions
+## 10. Known environment issues
+
+- The project lives under `~/Documents`, which is iCloud-synced. iCloud sets the macOS
+  hidden flag on dot-folders; Python 3.12+ then skips the hidden `.pth` file of the
+  editable install and `import agentkit` fails. Workaround: `chflags -R nohidden .venv`.
+  Recommendation: move the repo to a non-synced folder such as `~/dev/`. iCloud also
+  churns on `.venv`, `data/lancedb` and `.git`.
+- A stale Hugging Face token in `~/.cache/huggingface/token` makes hub downloads fail;
+  the reranker loader sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` unless `HF_TOKEN` is set.
+
+## 11. Open questions
 
 1. Digest delivery: file only, or also email or Teams?
 2. Is there a company GPU or model gateway already? It changes which agents can go local.

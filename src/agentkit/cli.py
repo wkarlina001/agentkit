@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -212,6 +213,19 @@ def doctor() -> None:
 
     good(f"agentkit {__version__}, python {sys.version.split()[0]}, root {root}")
 
+    # macOS: iCloud Drive sets the hidden flag on dot-folders such as .venv, and this
+    # Python skips hidden .pth files, which silently removes the editable install.
+    if sys.platform == "darwin":
+        import stat as _stat
+
+        site_packages = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        hidden_flag = getattr(_stat, "UF_HIDDEN", 0x8000)
+        hidden = [p.name for p in site_packages.glob("*.pth") if getattr(p.stat(), "st_flags", 0) & hidden_flag]
+        if hidden:
+            bad(f"hidden flag on {', '.join(hidden)}; Python ignores them. Run: chflags -R nohidden {sys.prefix}")
+        else:
+            good("venv .pth files are not hidden")
+
     try:
         models = load_models(root)
         good(f"config/models.yaml: {len(models.profiles)} profiles, default '{models.default_profile}'")
@@ -232,35 +246,78 @@ def doctor() -> None:
         good("anthropic: credential found in environment")
     elif (Path.home() / ".config" / "anthropic").exists():
         good("anthropic: `ant auth login` profile directory present")
+    elif any(p.provider == "anthropic" and p.name == models.default_profile for p in models.profiles.values()):
+        warn("anthropic: default profile needs a credential. Run `ant auth login` or set ANTHROPIC_API_KEY")
     else:
-        warn("anthropic: no credential. Run `ant auth login` or set ANTHROPIC_API_KEY (Claude profiles will fail)")
+        console.print("[dim]info anthropic: no credential; only needed if you select a claude-* profile[/dim]")
 
     # Local servers: one check per distinct base_url.
-    seen: set[str] = set()
-    for p in models.profiles.values():
-        if p.provider != "openai_compat" or not p.base_url or p.base_url in seen:
-            continue
-        seen.add(p.base_url)
-        tags_url = p.base_url.rstrip("/").removesuffix("/v1") + "/api/tags"
+    from .config import load_rag_config
+
+    rag = load_rag_config(root)
+    urls = {p.base_url for p in models.profiles.values() if p.provider == "openai_compat" and p.base_url}
+    if rag.embeddings.backend == "openai_compat" and rag.embeddings.base_url:
+        urls.add(rag.embeddings.base_url)
+    available_by_url: dict[str, set[str] | None] = {}
+    for url in sorted(urls):
+        tags_url = url.rstrip("/").removesuffix("/v1") + "/api/tags"
         try:
             with urllib.request.urlopen(tags_url, timeout=3) as r:  # noqa: S310 - local URL from config
                 data = json.loads(r.read().decode())
             available = {m.get("name", "") for m in data.get("models", [])}
-            good(f"ollama at {p.base_url}: {len(available)} models pulled")
-            for q in models.profiles.values():
-                if q.provider == "openai_compat" and q.base_url == p.base_url:
-                    if q.model in available or f"{q.model}:latest" in available:
-                        good(f"  model {q.model} present (profile {q.name})")
-                    else:
-                        warn(f"  model {q.model} not pulled (profile {q.name}): ollama pull {q.model}")
+            available_by_url[url] = available
+            good(f"ollama at {url}: {len(available)} models pulled")
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-            # Not Ollama or not running; try a generic OpenAI-compatible models list.
-            try:
-                with urllib.request.urlopen(p.base_url.rstrip("/") + "/models", timeout=3) as r:  # noqa: S310
+            try:  # not Ollama or not running; try a generic OpenAI-compatible models list
+                with urllib.request.urlopen(url.rstrip("/") + "/models", timeout=3) as r:  # noqa: S310
                     json.loads(r.read().decode())
-                good(f"openai-compatible server at {p.base_url} responds")
+                available_by_url[url] = set()
+                good(f"openai-compatible server at {url} responds")
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-                warn(f"no server at {p.base_url} (profiles using it will fail). Start Ollama: `ollama serve`")
+                available_by_url[url] = None
+                warn(f"no server at {url} (profiles using it will fail). Start Ollama: `ollama serve`")
+
+    def model_present(url: str, name: str) -> bool | None:
+        avail = available_by_url.get(url)
+        if not avail:
+            return None
+        return name in avail or f"{name}:latest" in avail
+
+    for p in models.profiles.values():
+        if p.provider != "openai_compat" or not p.base_url:
+            continue
+        present = model_present(p.base_url, p.model)
+        if present is True:
+            good(f"  model {p.model} present (profile {p.name})")
+        elif present is False:
+            warn(f"  model {p.model} not pulled (profile {p.name}): ollama pull {p.model}")
+
+    # Document pipeline
+    if rag.embeddings.backend == "openai_compat":
+        present = model_present(rag.embeddings.base_url or "", rag.embeddings.model)
+        if present is True:
+            good(f"embeddings: {rag.embeddings.model} present")
+        elif present is False:
+            warn(f"embeddings model {rag.embeddings.model} not pulled: ollama pull {rag.embeddings.model}")
+    else:
+        console.print(f"[dim]info embeddings backend {rag.embeddings.backend} ({rag.embeddings.model}); not probed[/dim]")
+    if rag.reranker.backend == "fastembed":
+        try:
+            import fastembed  # noqa: F401
+
+            good(f"reranker: fastembed installed ({rag.reranker.model}); first use downloads the model")
+        except ImportError:
+            warn("reranker: fastembed missing. Run `uv sync --extra rerank` or set reranker.backend: none")
+    else:
+        console.print("[dim]info reranker disabled[/dim]")
+    index_dir = root / rag.data_dir / "lancedb"
+    if index_dir.exists():
+        from .rag.store import Store
+
+        stats = Store(index_dir).stats()
+        good(f"index: {stats['docs']} docs, {stats['chunks']} chunks in {index_dir.relative_to(root)}")
+    else:
+        console.print("[dim]info no document index yet: agentkit ingest <folder>[/dim]")
 
     if not (root / "memory" / "profile.md").exists():
         warn("memory/profile.md missing; agents run without user profile")
@@ -312,6 +369,245 @@ def runs(
             f"${done.get('cost_usd', 0):.4f}" if done else "",
         )
     console.print(table)
+
+
+# ------------------------------------------------------------------- documents
+
+
+@app.command()
+def ingest(
+    paths: list[Path] = typer.Argument(..., help="Files or folders (.pdf, .md, .txt)"),
+    force: bool = typer.Option(False, "--force", help="Re-index even if the file is unchanged"),
+) -> None:
+    """Parse, chunk, embed and index documents into the local store."""
+    root = _bootstrap()
+    from .rag.ingest import ingest_paths
+    from .rag.service import get_rag_service
+
+    try:
+        svc = get_rag_service(root, with_reranker=False)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    counts: dict[str, int] = {}
+    colours = {"added": "green", "updated": "green", "unchanged": "dim", "skipped": "yellow", "error": "red"}
+
+    def progress(res) -> None:  # noqa: ANN001
+        counts[res.status] = counts.get(res.status, 0) + 1
+        extra = f" ({res.n_pages} pages, {res.n_chunks} chunks)" if res.n_chunks else ""
+        tail = f" {res.error}" if res.error else ""
+        console.print(f"[{colours[res.status]}]{res.status:<9}[/{colours[res.status]}] {Path(res.path).name}{extra}{tail}")
+
+    results = ingest_paths(
+        paths,
+        svc.store,
+        svc.embedder,
+        chunk_chars=svc.cfg.chunk_chars,
+        overlap_paragraphs=svc.cfg.chunk_overlap_paragraphs,
+        force=force,
+        on_progress=progress,
+    )
+    if not results:
+        console.print("no supported files found (.pdf, .md, .txt)")
+        return
+    stats = svc.store.stats()
+    console.print(f"[dim]{counts} | index: {stats['docs']} docs, {stats['chunks']} chunks in {svc.store.path.relative_to(root)}[/dim]")
+
+
+@app.command()
+def docs() -> None:
+    """List indexed documents."""
+    root = _bootstrap()
+    from .rag.service import get_rag_service
+
+    rows = get_rag_service(root, with_reranker=False).store.list_docs()
+    if not rows:
+        console.print("no documents indexed. Run: agentkit ingest <folder>")
+        return
+    table = Table(title="Indexed documents")
+    for col in ("title", "file", "pages", "chunks", "ingested"):
+        table.add_column(col)
+    for d in rows:
+        table.add_row(d["title"][:70], Path(d["source"]).name, str(d["n_pages"]), str(d["n_chunks"]), d["ingested_at"][:16])
+    console.print(table)
+
+
+@app.command()
+def search(
+    query: str = typer.Argument(...),
+    k: int = typer.Option(6, "-k"),
+    doc: str | None = typer.Option(None, "--doc", help="Restrict to documents whose title or filename contains this"),
+    no_rerank: bool = typer.Option(False, "--no-rerank"),
+) -> None:
+    """Show the passages retrieval would hand to the model."""
+    root = _bootstrap()
+    from .rag.service import get_rag_service
+
+    try:
+        svc = get_rag_service(root, with_reranker=not no_rerank)
+        hits = svc.retriever.search(query, k=k, doc_ids=svc.resolve_doc_ids(doc))
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    if not hits:
+        console.print("no results")
+        return
+    for n, h in enumerate(hits, start=1):
+        c = h.chunk
+        ranks = f"vec#{h.vec_rank or '-'} fts#{h.fts_rank or '-'}"
+        score = f"rerank={h.rerank_score:.2f}" if h.rerank_score is not None else f"rrf={h.score:.4f}"
+        console.print(
+            f"[bold][{n}][/bold] {c['doc_title'][:60]}, p.{c['page_start']}-{c['page_end']} "
+            f"[dim]({Path(c['source']).name}; {ranks} {score})[/dim]"
+        )
+        text = c["text"].replace("\n", " ")
+        console.print("    " + text[:400] + ("…" if len(text) > 400 else ""))
+
+
+@app.command()
+def ask(
+    question: str = typer.Argument(...),
+    profile: str | None = typer.Option(None, "--profile", "-p"),
+    model: str | None = typer.Option(None, "--model"),
+    doc: str | None = typer.Option(None, "--doc", help="Restrict to documents whose title or filename contains this"),
+    k: int | None = typer.Option(None, "-k", help="Passages to use (default: rag.top_k)"),
+    whole: bool | None = typer.Option(None, "--whole/--rag", help="Force whole-document or retrieval mode (default: auto)"),
+    no_rerank: bool = typer.Option(False, "--no-rerank"),
+    show_passages: bool = typer.Option(False, "--show-passages"),
+) -> None:
+    """Answer a question from the indexed documents, with checked citations."""
+    root = _bootstrap()
+    from .rag.answer import answer_whole_document, answer_with_passages, fits_context, format_passages
+    from .rag.service import get_rag_service
+
+    try:
+        models = load_models(root)
+        prof = resolve_profile(models, None, profile)
+        if model:
+            prof = replace(prof, model=model)
+        provider = make_provider(prof)
+        svc = get_rag_service(root, with_reranker=not no_rerank)
+        doc_ids = svc.resolve_doc_ids(doc)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+
+    memory = load_memory_profile(root)
+    log = RunLog(root, "ask", prof.name)
+    log.write("request", question=question, doc=doc, k=k, whole=whole)
+    started = time.monotonic()
+
+    use_whole = False
+    target = None
+    if doc_ids and len(doc_ids) == 1:
+        target = svc.store.get_doc(doc_ids[0]) or {}
+        fits = fits_context(int(target.get("n_chars", 0)), prof.context_window, svc.cfg.whole_doc_fraction)
+        use_whole = whole is True or (whole is None and fits)
+        if whole is True and not fits:
+            console.print("[yellow]warning: the document probably exceeds the model's context; trying anyway[/yellow]")
+    elif whole is True:
+        _fail("--whole needs --doc matching exactly one document")
+        return
+
+    try:
+        if use_whole:
+            pages = svc.store.get_pages(target["doc_id"])
+            ans = answer_whole_document(question, target, pages, provider, extra_context=memory)
+        else:
+            hits = svc.retriever.search(question, k=k or svc.cfg.top_k, doc_ids=doc_ids)
+            log.write(
+                "retrieval",
+                hits=[{"id": h.id, "page": h.chunk["page_start"], "rerank": h.rerank_score, "rrf": round(h.score, 5)} for h in hits],
+            )
+            ans = answer_with_passages(question, hits, provider, extra_context=memory)
+    except Exception as e:  # noqa: BLE001 - surface provider/store errors
+        log.write("error", error=f"{type(e).__name__}: {e}")
+        _fail(f"{type(e).__name__}: {e}")
+        return
+
+    if show_passages and ans.hits:
+        console.print("[dim]" + format_passages(ans.hits)[0] + "[/dim]\n")
+    console.print(ans.text)
+    cited = ans.cited_sources()
+    if cited:
+        console.print("\n[bold]Sources[/bold]")
+        for s in cited:
+            tag = f"[{s.n}]" if ans.mode == "rag" else f"[p.{s.n}]"
+            console.print(f"  {tag} {s.label()}")
+    elif ans.hits:
+        console.print("[yellow]the answer contains no citations[/yellow]")
+    if ans.dropped_citations:
+        console.print(f"[yellow]dropped citations to passages that were not retrieved: {ans.dropped_citations}[/yellow]")
+    u = ans.usage
+    seconds = time.monotonic() - started
+    console.print(
+        f"[dim]mode={ans.mode} model={prof.model} in={u.input_tokens} out={u.output_tokens} "
+        f"{seconds:.1f}s log={log.path.relative_to(root)}[/dim]"
+    )
+    log.write("done", mode=ans.mode, text=ans.text, cited=ans.cited, dropped=ans.dropped_citations, usage=u.as_dict(), seconds=round(seconds, 2))
+
+
+# ----------------------------------------------------------------------- evals
+
+evals_app = typer.Typer(help="Run evaluation sets against a model profile.", no_args_is_help=True)
+app.add_typer(evals_app, name="evals")
+
+
+@evals_app.command("run")
+def evals_run(
+    name: str = typer.Argument("doc-qa", help="Eval set under evals/<name>/questions.yaml"),
+    profile: str | None = typer.Option(None, "--profile", "-p"),
+    model: str | None = typer.Option(None, "--model"),
+    retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Score retrieval only, no answers"),
+    no_rerank: bool = typer.Option(False, "--no-rerank"),
+) -> None:
+    """Run an eval set and save a JSON report under evals/reports/."""
+    root = _bootstrap()
+    if name != "doc-qa":
+        _fail(f"unknown eval set '{name}' (available: doc-qa)")
+        return
+    from .evals.doc_qa import load_cases, run_eval, save_report, summarize
+    from .rag.service import get_rag_service
+
+    cases_path = root / "evals" / name / "questions.yaml"
+    if not cases_path.exists():
+        _fail(f"missing {cases_path.relative_to(root)}")
+        return
+    k, cases = load_cases(cases_path)
+    try:
+        svc = get_rag_service(root, with_reranker=not no_rerank)
+        provider = None
+        label = "retrieval-only"
+        if not retrieval_only:
+            prof = resolve_profile(load_models(root), None, profile)
+            if model:
+                prof = replace(prof, model=model)
+            provider = make_provider(prof)
+            label = prof.name + (f"-{model}" if model else "")
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    if no_rerank:
+        label += "-norerank"
+
+    def mark(v: bool | None) -> str:
+        return "[green]✓[/green]" if v else ("[red]✗[/red]" if v is False else "[dim]-[/dim]")
+
+    def on_case(r) -> None:  # noqa: ANN001
+        console.print(f"{mark(r.retrieval_hit)} retr {mark(r.keyword_pass)} kw {mark(r.citations_pass)} cite {r.seconds:>6.1f}s  {r.q[:72]}")
+        if r.retrieval_hit is False:
+            console.print(f"      [dim]top: {', '.join(r.top[:4])}[/dim]")
+        if r.keyword_pass is False or r.citations_pass is False:
+            console.print(f"      [dim]answer: {r.answer[:220].replace(chr(10), ' ')}[/dim]")
+
+    results = run_eval(cases, svc, provider, k, on_case=on_case)
+    summary = summarize(results)
+    report = save_report(root, name, label.replace("/", "_").replace(":", "-"), results, summary)
+    console.print(
+        f"\n[bold]n={summary['n']} retrieval={summary['retrieval_hit_rate']} keywords={summary['keyword_pass_rate']} "
+        f"citations={summary['citation_pass_rate']} mean={summary['mean_seconds']}s[/bold]"
+    )
+    console.print(f"[dim]report: {report.relative_to(root)}[/dim]")
 
 
 if __name__ == "__main__":

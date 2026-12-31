@@ -17,6 +17,7 @@ if ! curl -fsS http://localhost:11434/api/tags >/dev/null 2>&1; then
   done
 fi
 
-ollama pull qwen3:8b
-ollama pull qwen3:4b
+ollama pull qwen3:8b      # agent / answering model (local-agent profile)
+ollama pull qwen3:4b      # fast triage model (local-small profile)
+ollama pull bge-m3        # embeddings for the document index
 ollama list
