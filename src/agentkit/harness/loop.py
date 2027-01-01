@@ -24,6 +24,7 @@ from ..config import AgentConfig
 from ..llm.base import Message, Provider, ToolCall, ToolSpec, Usage
 from ..llm.text_tool_parser import parse_tool_calls, render_tool_instructions
 from .compact import compact_messages, estimate_tokens
+from .compress import compress_tool_result
 from .registry import ToolRegistry, ToolResult
 from .runlog import RunLog
 
@@ -75,6 +76,7 @@ class RunResult:
     verified: bool | None = None  # None: not checked; True: passed (first time or after the retry)
     verify_problems: list[str] = field(default_factory=list)
     compactions: int = 0
+    tool_compressions: int = 0
 
 
 def build_system_prompt(agent: AgentConfig, memory_profile: str, text_tools: list[ToolSpec] | None, extra: str = "") -> str:
@@ -131,6 +133,7 @@ def run_agent(
     stop_reason = "max_steps"
     steps = 0
     compactions = 0
+    tool_compressions = 0
     verified: bool | None = None
     verify_problems: list[str] = []
     retried = False
@@ -201,6 +204,20 @@ def run_agent(
         results = _execute(calls, registry, agent, confirm, emit, log)
         tool_errors += sum(1 for r in results if r.is_error)
 
+        # Oversized results are shortened to what bears on the request before the model sees them.
+        if agent.max_tool_result_chars > 0:
+            for i, (call, res) in enumerate(zip(calls, results)):
+                if len(res.content) > agent.max_tool_result_chars:
+                    shorter, c_usage, method = compress_tool_result(
+                        call.name, res.content, user_input, provider, max_chars=agent.max_tool_result_chars, effort=CHEAP_EFFORT,
+                    )
+                    total.add(c_usage)
+                    if method:
+                        tool_compressions += 1
+                        log("compress", tool=call.name, before=len(res.content), after=len(shorter), method=method)
+                        emit("compress_tool", {"tool": call.name, "before": len(res.content), "after": len(shorter), "method": method})
+                        results[i] = ToolResult(shorter, is_error=res.is_error)
+
         if native:
             for call, res in zip(calls, results):
                 messages.append(
@@ -219,7 +236,7 @@ def run_agent(
         final_text, _ = parse_tool_calls(final_text)
     cost = provider.capabilities.estimate_cost(total)
     log("done", steps=steps, stop_reason=stop_reason, usage=total.as_dict(), cost_usd=round(cost, 6),
-        tool_errors=tool_errors, verified=verified, compactions=compactions)
+        tool_errors=tool_errors, verified=verified, compactions=compactions, tool_compressions=tool_compressions)
     return RunResult(
         text=final_text,
         messages=messages,
@@ -233,6 +250,7 @@ def run_agent(
         verified=verified,
         verify_problems=verify_problems,
         compactions=compactions,
+        tool_compressions=tool_compressions,
     )
 
 

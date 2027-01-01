@@ -46,7 +46,7 @@ then `default_profile` in `config/models.yaml`.
 
 ## How the agents get smarter
 
-Five mechanisms sit around the loop. All of them are optional per agent and
+Six mechanisms sit around the loop. All of them are optional per agent and
 all of them work with the local models.
 
 - **Skills** (`skills/*.md`): written procedures for recurring tasks. The
@@ -71,6 +71,11 @@ all of them work with the local models.
   older part is folded into a model-written summary and the recent part kept
   verbatim, never splitting a tool call from its result. Long sessions keep
   working on 16k-context models.
+- **Tool-result compression** (`max_tool_result_chars`, default 8000): a tool
+  result longer than that is shortened by the model, thinking off, to what
+  bears on the current request (numbers, names, paths and errors kept
+  verbatim) with one line on what was left out. If that call fails, a
+  head-and-tail clip is used. `0` disables it for an agent.
 - **Ratings and escalation**: `/good` or `/bad [note]` in chat, or
   `agentkit rate <run-log> good|bad`, marks the episode (preferred or
   excluded in recall) and writes the turn to `evals/<agent>/feedback.yaml`;
@@ -118,6 +123,7 @@ uv run agentkit watch seen               # what earlier digests already covered
 uv run agentkit watch reset              # forget everything (next run repeats the window)
 
 uv run agentkit research "How are LLMs being used for air traffic control communications?"
+uv run agentkit research "..." --rounds 2            # after round one the model names gaps and searches again
 uv run agentkit chat --agent field-watcher -v        # interactive: search_web, search_arxiv, fetch_url...
 ```
 
@@ -157,7 +163,11 @@ search queries, DuckDuckGo (`ddgs`, no key) and arXiv are searched, the top
 pages are read (trafilatura for HTML, PyMuPDF for PDFs, cached a week), and the
 brief cites `[n]` sources with a "Confidence and gaps" section. Citations to
 sources that do not exist are dropped and reported. Briefs land in
-`digests/research/`.
+`digests/research/`. With `--rounds 2` (up to 4) it becomes a deep-research
+loop: after each round the model states what the sources still leave open,
+writes new queries, and the extra sources join the brief; it stops early when
+it judges the sources sufficient. Excerpts are re-trimmed so the final prompt
+still fits a 16k window.
 
 Weekly schedule on macOS (Monday 08:30 by default; Ollama must be running, for
 example via `brew services start ollama`):
@@ -167,6 +177,24 @@ scripts/install_launchd.sh                 # WEEKDAY=3 HOUR=9 MINUTE=0 scripts/i
 launchctl kickstart -k gui/$(id -u)/com.agentkit.watch   # run it now
 scripts/install_launchd.sh --uninstall
 ```
+
+## Aviation ops: weather, traffic, distances
+
+```bash
+uv run agentkit chat --agent aviation-ops --once "METAR and TAF for EHAM, and the flight category"
+uv run agentkit chat --agent aviation-ops --once "How many aircraft are airborne within a degree of Schiphol right now?"
+uv run agentkit chat --agent aviation-ops --once "Distance EHAM to LFPG in nm and time at 430 kt"
+```
+
+The `aviation-ops` agent has live tools: `metar_taf` and `station_info`
+(aviationweather.gov, no key), `opensky_states` (OpenSky Network live state
+vectors in a lat/lon box, anonymous or with `OPENSKY_CLIENT_ID` /
+`OPENSKY_CLIENT_SECRET`), `aviation_convert` (kt, km/h, m/s, ft, FL, nm, C, F)
+and `great_circle` (distance and bearing, optional time at a ground speed).
+Its prompt requires every weather fact, position or number to come from a tool
+call in the conversation, with the observation time and its age. The
+`station-brief` skill gives it a fixed order for a one-airport brief.
+`evals/aviation-ops/` holds two offline arithmetic cases and two network cases.
 
 ## Datasets: first look
 
@@ -342,8 +370,8 @@ evals/<suite>/            doc-qa/questions.yaml, triage/cases.yaml, agent suites
 evals/reports/            per-suite JSON reports (gitignored) and <stamp>-matrix.md tables (tracked)
 scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh, launchd plist template
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
-src/agentkit/harness/     loop (plan, verify, compaction), tool registry, run logs, episodes, context (skills, recall, escalation)
-src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, memory, files, python_exec, data, skills)
+src/agentkit/harness/     loop (plan, verify, compaction, result compression), tool registry, run logs, episodes, context (skills, recall, escalation)
+src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, memory, files, python_exec, data, skills, aviation)
 src/agentkit/sandbox.py   subprocess runner behind run_python
 src/agentkit/skills.py    skill files: front matter, matching to agents, prompt index
 src/agentkit/feedback.py  ratings on answers → episode rating + evals/<agent>/feedback.yaml

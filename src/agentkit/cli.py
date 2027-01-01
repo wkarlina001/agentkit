@@ -124,6 +124,8 @@ def chat(
             console.print(f"[dim]verify:[/dim] {state}")
         elif kind == "compact":
             console.print(f"[dim]compacted {payload['before']} → {payload['after']} messages[/dim]")
+        elif kind == "compress_tool":
+            console.print(f"[dim]{payload['tool']} output {payload['before']:,} → {payload['after']:,} chars ({payload['method']})[/dim]")
 
     from .harness import finish_run, prepare_run, run_with_escalation
 
@@ -1343,7 +1345,8 @@ def research(
     question: str = typer.Argument(..., help="The question to research"),
     profile: str | None = typer.Option(None, "--profile", "-p"),
     model: str | None = typer.Option(None, "--model"),
-    max_sources: int = typer.Option(8, "--max-sources", help="Pages and papers to read"),
+    max_sources: int = typer.Option(8, "--max-sources", help="Pages and papers to read in the first round"),
+    rounds: int = typer.Option(1, "--rounds", "-r", min=1, max=4, help="Search rounds: after each, the model names gaps and searches again"),
     no_web: bool = typer.Option(False, "--no-web", help="Skip web search"),
     no_arxiv: bool = typer.Option(False, "--no-arxiv", help="Skip arXiv"),
     out: Path | None = typer.Option(None, "--out", help="Save the brief here (default digests/research/<date>-<slug>.md)"),
@@ -1366,12 +1369,12 @@ def research(
         return
     store = SeenStore(root / load_rag_config(root).data_dir / "agentkit.sqlite")
     log = RunLog(root, "research", prof.name)
-    log.write("request", question=question, max_sources=max_sources, web=not no_web, arxiv=not no_arxiv)
+    log.write("request", question=question, max_sources=max_sources, rounds=rounds, web=not no_web, arxiv=not no_arxiv)
     try:
         res = deep_research(
             question, provider, root=root, profile_text=load_memory_profile(root),
             max_sources=max_sources, use_web=not no_web, use_arxiv=not no_arxiv,
-            cache=store, out=out, save=not no_save, on_progress=_progress_printer(quiet),
+            cache=store, out=out, save=not no_save, on_progress=_progress_printer(quiet), rounds=rounds,
         )
     except Exception as e:  # noqa: BLE001
         log.write("error", error=f"{type(e).__name__}: {e}")

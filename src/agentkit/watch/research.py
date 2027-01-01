@@ -40,6 +40,23 @@ and what to check next.
 Rules: cite only numbers that exist; never invent names, numbers or results; if the sources do not
 answer the question, say so under Summary."""
 
+SYSTEM_GAPS = """You review research in progress. Given the question and the sources read so far, decide what
+the question still needs that the sources do not cover: missing angles, unverified claims, a
+named system or paper that should be read directly, more recent work. Then write up to 3 new
+search queries (3 to 7 keywords each, different from the ones already run) that would fill the
+gaps. If the sources already suffice, return empty lists. JSON only:
+{"gaps": ["..."], "queries": ["..."]}"""
+
+GAPS_SCHEMA = {
+    "title": "gaps",
+    "type": "object",
+    "properties": {
+        "gaps": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+    },
+    "required": ["gaps", "queries"],
+}
+
 
 @dataclass
 class ResearchSource:
@@ -68,10 +85,15 @@ class ResearchResult:
     seconds: float
     path: Path | None = None
     notes: list[str] = field(default_factory=list)
+    rounds: int = 1
+    gaps: list[str] = field(default_factory=list)
 
     def markdown(self) -> str:
         lines = [f"# Research brief: {self.question}", ""]
-        lines.append(f"_{datetime.now(UTC).date().isoformat()} · queries: {'; '.join(self.queries)}_")
+        rounds = f" · {self.rounds} rounds" if self.rounds > 1 else ""
+        lines.append(f"_{datetime.now(UTC).date().isoformat()}{rounds} · queries: {'; '.join(self.queries)}_")
+        if self.gaps:
+            lines.append(f"_Gaps pursued after the first round: {'; '.join(self.gaps)}_")
         lines += ["", self.text.strip(), "", "## Sources", ""]
         for s in self.sources:
             mark = "" if s.n in self.cited else " (not cited)"
@@ -143,7 +165,10 @@ def gather(
     cache: SeenStore | None = None,
     excerpt_chars: int = 2500,
     on_progress: Progress | None = None,
+    exclude: set[str] | None = None,
+    start: int = 1,
 ) -> tuple[list[ResearchSource], list[str]]:
+    """Search, pick up to max_sources new items (skipping `exclude` URLs) and read them; numbering starts at `start`."""
     say = on_progress or (lambda stage, msg: None)
     notes: list[str] = []
     found: list[Item] = []
@@ -163,6 +188,8 @@ def gather(
             found.extend(hits)
             say("search", f"arxiv '{q}': {len(hits)} results")
     unique, _ = dedupe(found)
+    if exclude:
+        unique = [i for i in unique if i.url not in exclude]
     # Interleave web and arXiv so one kind cannot crowd out the other.
     web = [i for i in unique if i.source == "web"]
     arx = [i for i in unique if i.source == "arxiv"]
@@ -176,7 +203,7 @@ def gather(
     sources: list[ResearchSource] = []
     with make_client() as client:
         for it in ordered:
-            n = len(sources) + 1
+            n = start + len(sources)
             if it.source == "arxiv":
                 sources.append(ResearchSource(n=n, title=it.title, url=it.url, kind="arxiv", excerpt=trim(it.summary, excerpt_chars), published=it.published))
                 continue
@@ -189,6 +216,30 @@ def gather(
             sources.append(ResearchSource(n=n, title=page.title or it.title, url=it.url, kind="web", excerpt=trim(excerpt, excerpt_chars), published=it.published, error=page.error))
             say("read", f"[{n}] {it.url}" + (" (cached)" if page.from_cache else "") + (f" — {page.error}" if page.error else ""))
     return sources, notes
+
+
+def find_gaps(question: str, sources: list[ResearchSource], queries_run: list[str], provider: Provider, *, effort: str | None = "none") -> tuple[list[str], list[str], Usage]:
+    """What the sources so far leave open, and new queries to close it. Empty queries mean: enough."""
+    body = "\n\n".join(f"[{s.n}] {s.label()}\n{trim(s.excerpt, 500)}" for s in sources) or "(no sources yet)"
+    user = (
+        f"Question: {question}\n\nQueries already run: {'; '.join(queries_run)}\n\nSources so far:\n\n{body}\n\nJSON with gaps and new queries:"
+    )
+    try:
+        resp = provider.complete(system=SYSTEM_GAPS, messages=[Message(role="user", content=user)], effort=effort, json_schema=GAPS_SCHEMA, max_tokens=400)
+    except Exception:  # noqa: BLE001 - a failed review just ends the rounds
+        return [], [], Usage()
+    data = extract_json(resp.text)
+    if not isinstance(data, dict):
+        return [], [], resp.usage
+    gaps = [str(g).strip() for g in (data.get("gaps") or []) if str(g).strip()][:4]
+    seen = {q.lower() for q in queries_run}
+    queries = []
+    for q in data.get("queries") or []:
+        q = str(q).strip()
+        if q and q.lower() not in seen:
+            queries.append(q)
+            seen.add(q.lower())
+    return gaps, queries[:3], resp.usage
 
 
 def write_brief(question: str, sources: list[ResearchSource], provider: Provider, *, profile_text: str = "", effort: str | None = None) -> tuple[str, list[int], list[int], Usage]:
@@ -216,7 +267,11 @@ def deep_research(
     save: bool = True,
     effort: str | None = None,
     on_progress: Progress | None = None,
+    rounds: int = 1,
 ) -> ResearchResult:
+    """One round: plan, search, read, write. More rounds: after each round the model names what is
+    still missing and writes new queries; the extra sources join the brief (up to half of
+    max_sources per extra round). Excerpts are re-trimmed so the final prompt fits the window."""
     say = on_progress or (lambda stage, msg: None)
     started = time.monotonic()
     usage = Usage()
@@ -227,12 +282,38 @@ def deep_research(
     say("plan", "; ".join(queries))
 
     ctx = provider.capabilities.context_window
-    excerpt_chars = int(max(1200, min(3500, (ctx * 0.55 * 4 - 6000) / max(1, max_sources))))
+    budget_chars = ctx * 0.55 * 4 - 6000
+    excerpt_chars = int(max(1200, min(3500, budget_chars / max(1, max_sources))))
     sources, notes = gather(
         queries, max_sources=max_sources, use_web=use_web, use_arxiv=use_arxiv,
         cache=cache, excerpt_chars=excerpt_chars, on_progress=say,
     )
     say("gather", f"{len(sources)} sources")
+
+    gaps_all: list[str] = []
+    rounds_done = 1
+    for _ in range(2, max(1, rounds) + 1):
+        say("review", "checking what the sources leave open")
+        gaps, new_queries, u = find_gaps(question, sources, queries, provider)
+        usage.add(u)
+        if not new_queries:
+            say("review", "sources suffice; no further round")
+            break
+        rounds_done += 1
+        gaps_all += gaps
+        say("review", ("gaps: " + "; ".join(gaps) + " · " if gaps else "") + "new queries: " + "; ".join(new_queries))
+        more, more_notes = gather(
+            new_queries, max_sources=max(2, max_sources // 2), use_web=use_web, use_arxiv=use_arxiv, cache=cache,
+            excerpt_chars=excerpt_chars, on_progress=say, exclude={s.url for s in sources}, start=len(sources) + 1,
+        )
+        sources += more
+        notes += more_notes
+        queries += new_queries
+        say("gather", f"round {rounds_done}: {len(more)} more sources ({len(sources)} total)")
+    if len(sources) > max_sources:  # keep the final prompt inside the window
+        per = int(max(900, budget_chars / len(sources)))
+        for s in sources:
+            s.excerpt = trim(s.excerpt, per)
 
     say("write", f"drafting the brief with {provider.model}")
     text, cited, dropped, u = write_brief(question, sources, provider, profile_text=profile_text, effort=effort)
@@ -243,6 +324,7 @@ def deep_research(
     result = ResearchResult(
         question=question, text=text, sources=sources, cited=cited, dropped=dropped,
         queries=queries, usage=usage, seconds=time.monotonic() - started, notes=notes,
+        rounds=rounds_done, gaps=gaps_all,
     )
     if save and root is not None:
         path = out or (root / "digests" / "research" / f"{datetime.now(UTC).date().isoformat()}-{slugify(question)}.md")

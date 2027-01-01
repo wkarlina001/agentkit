@@ -1,0 +1,28 @@
+# aviation-ops eval. Offline cases use the arithmetic tools; network cases need the internet
+# (skipped by --offline) and depend on live data, so they check tool use, not values.
+agent: aviation-ops
+max_wall_seconds: 240
+cases:
+  - name: convert-speed
+    input: "Convert 250 knots to km/h using the conversion tool and give me the number."
+    expect_tools: [aviation_convert]
+    expect_any: ["463"]
+    max_steps: 4
+
+  - name: great-circle-ams-cdg
+    input: "Great-circle distance from Amsterdam Schiphol (52.3086, 4.7639) to Paris CDG (49.0097, 2.5479), in nautical miles, and the time at 430 kt."
+    expect_tools: [great_circle]
+    expect_any: ["214", "215", "216"]
+    max_steps: 4
+
+  - name: metar-eham
+    input: "What is the current METAR at EHAM and what flight category is it?"
+    expect_tools: [metar_taf]
+    expect_regex: "EHAM"
+    network: true
+
+  - name: traffic-near-schiphol
+    input: "How many aircraft are airborne within about one degree of Schiphol right now? Summarise by altitude band."
+    expect_tools: [opensky_states]
+    expect_any: ["aircraft", "airborne", "snapshot"]
+    network: true
