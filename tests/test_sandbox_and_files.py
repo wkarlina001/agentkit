@@ -149,3 +149,32 @@ def test_run_python_path_hint_points_at_project_file(tmp_path):
     assert path_hints("No such file or directory: '/nope/x.csv'", ws, root) == []
     assert path_hints("No such file or directory: 'missing.csv'", ws, root) == []
     assert len(path_hints(stderr + stderr, ws, root)) == 1
+
+
+def test_normalise_code_undoes_escaped_newlines():
+    from agentkit.tools.python_exec import normalise_code
+
+    broken = "import pandas as pd\\ndf = pd.read_csv('x.csv')\\nprint(df['a'].nunique())"
+    fixed = normalise_code(broken)
+    assert fixed == "import pandas as pd\ndf = pd.read_csv('x.csv')\nprint(df['a'].nunique())"
+    # real newlines, a valid one-liner with '\n' in a string, and hopeless code are left alone
+    assert normalise_code("a = 1\nprint(a)") == "a = 1\nprint(a)"
+    assert normalise_code("print('a\\nb')") == "print('a\\nb')"
+    assert normalise_code("def (:\\n  x") == "def (:\\n  x"
+
+
+def test_csv_hint_detects_semicolon_files(tmp_path):
+    from agentkit.tools.python_exec import csv_hints
+
+    root = tmp_path
+    (root / "evals" / "data").mkdir(parents=True)
+    (root / "evals" / "data" / "flights.csv").write_text("flight_id;origin;dep_time;load\nF1;EDDF;2024-01-01;1.5\n")
+    (root / "plain.csv").write_text("a,b,c\n1,2,3\n")
+    code = "import pandas as pd\ndf = pd.read_csv('evals/data/flights.csv')\nprint(df['origin'])"
+    hints = csv_hints(code, "KeyError: 'origin'", root)
+    assert len(hints) == 1 and "sep=';'" in hints[0] and "flight_id;origin" in hints[0]
+    # absolute path works too; an explicit sep, a comma file, or a different error give nothing
+    assert csv_hints(f"pd.read_csv('{root / 'evals/data/flights.csv'}')", "KeyError: 'x'", root)
+    assert csv_hints("pd.read_csv('evals/data/flights.csv', sep=';')", "KeyError: 'x'", root) == []
+    assert csv_hints("pd.read_csv('plain.csv')", "KeyError: 'x'", root) == []
+    assert csv_hints(code, "ZeroDivisionError", root) == []
