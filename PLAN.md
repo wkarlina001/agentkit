@@ -10,7 +10,7 @@ registry, GitHub read-only server, `firstlook` dataset pipeline, `task-runner` a
 `dataset-firstlook` agents). Phase 4 done (paper notes from arXiv, URL or file under a JSON
 schema, notes indexed into the document store, `remember`/`forget` tools on the memory profile,
 `paper-notes` agent). Phase 5 done (eval suites per agent plus triage, model matrix, MCP server
-over stdio, OpenAI-compatible API; 123 unit tests). Ollama is the default; the user has no
+over stdio, OpenAI-compatible API; 126 unit tests). Ollama is the default; the user has no
 Anthropic API key, so the Anthropic adapter is untested against the live API. Code is on GitHub,
 public under MIT since 2027-01-01: https://github.com/wkarlina001/agentkit. All planned phases
 are complete; what remains is use, and re-running the matrix when a model or prompt changes.
@@ -19,15 +19,22 @@ Latest model matrix (2027-01-01, M2 Pro 16 GB, Ollama; pass rate · mean seconds
 
 | suite | local-agent (qwen3:8b) | local-small (qwen3:4b) |
 |---|---|---|
-| assistant | 100% · 14 s | 100% · 17 s |
-| dataset-firstlook | 67% · 127 s | 33% · 55 s |
-| doc-qa | 100% · 41 s | 71% · 34 s |
-| task-runner | 80% · 43 s | 100% · 48 s |
-| triage | 83% · 2 s | 92% · 1 s |
+| assistant | 100% · 14 s | 100% · 34 s |
+| dataset-firstlook | 100% · 56 s | 67% · 63 s |
+| doc-qa | 100% · 39 s | 100% · 35 s |
+| task-runner | 100% · 96 s | 100% · 42 s |
+| triage | 75% · 2 s | 92% · 1 s |
 
-Reading: the 8B model is the safe default for anything that must cite or reason over data;
-the 4B model is enough for triage and simple tool chores and is faster. Cloud profiles get a
-column the day credentials exist (`agentkit evals matrix --profiles local-agent,claude`).
+Reading: the first run (same day) scored dataset-firstlook at 67% / 33% and task-runner at
+80% on the 8B model. The run logs showed harness problems, not model limits: qwen3 sends
+Python with literal `\n` escapes at times, relative paths fail in the sandbox workspace, and a
+`;` CSV read with the default separator gives one wide column. `run_python` now repairs the
+escapes and hints at the real path and separator, and the firstlook agent profiles a file
+before writing pandas for it. What remains is model behaviour (the 4B model sometimes answers
+with its reasoning instead of a tool call; triage is a point generous on off-topic items).
+Both local models are usable for every agent; the 8B model is the default where citations or
+data reasoning matter. Cloud profiles get a column the day credentials exist
+(`agentkit evals matrix --profiles local-agent,claude`).
 
 ## 1. Goal and constraints
 

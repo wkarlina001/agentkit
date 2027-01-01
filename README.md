@@ -217,15 +217,20 @@ Latest run (2027-01-01, M2 Pro 16 GB, Ollama; pass rate · mean seconds per case
 
 | suite | local-agent (qwen3:8b) | local-small (qwen3:4b) |
 |---|---|---|
-| assistant | 100% · 14 s | 100% · 17 s |
-| dataset-firstlook | 67% · 127 s | 33% · 55 s |
-| doc-qa | 100% · 41 s | 71% · 34 s |
-| task-runner | 80% · 43 s | 100% · 48 s |
-| triage | 83% · 2 s | 92% · 1 s |
+| assistant | 100% · 14 s | 100% · 34 s |
+| dataset-firstlook | 100% · 56 s | 67% · 63 s |
+| doc-qa | 100% · 39 s | 100% · 35 s |
+| task-runner | 100% · 96 s | 100% · 42 s |
+| triage | 75% · 2 s | 92% · 1 s |
 
-The 8B model is the default where answers must cite or reason over data; the
-4B model is enough for triage and simple tool chores. The full table with token
-counts is in `evals/reports/`.
+The first matrix run found two harness bugs that looked like model failures:
+qwen3 sometimes sends Python with escaped newlines, and a `;`-separated CSV
+read with the default separator yields one wide column. Both are repaired in
+the `run_python` tool now, which is what moved `dataset-firstlook` from 67% to
+100% on the 8B model. Remaining misses are model behaviour: the 4B model
+occasionally answers with its reasoning instead of calling a tool, and both
+models rate off-topic items a point or two above the expected range in triage.
+The full tables with token counts are in `evals/reports/`.
 
 ## Use from Claude Code, Cursor or Open WebUI
 
