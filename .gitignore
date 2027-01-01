@@ -5,7 +5,10 @@ __pycache__/
 dist/
 *.egg-info/
 .env
-data/
+/data/
 runs/
-evals/reports/
-reports/                # first-look reports are derived from your data; keep them local
+# per-run eval JSON: model answers may quote local paths. The matrix tables are documentation and stay tracked.
+evals/reports/*
+!evals/reports/*-matrix.md
+# first-look reports are derived from your data; keep them local
+/reports/

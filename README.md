@@ -192,6 +192,55 @@ which every agent receives in its system prompt; `forget` removes one. The tool
 asks before writing and warns when the profile grows past about 4,000
 characters, since every character is paid for on every call.
 
+## Evals: which model can do which job
+
+```bash
+uv run agentkit evals suites                              # the suites under evals/ and their case counts
+uv run agentkit evals run assistant                       # one suite on the default profile
+uv run agentkit evals run triage --profile local-small    # does qwen3:4b score items like you would?
+uv run agentkit evals matrix --profiles local-agent,local-small   # every suite × every profile
+uv run agentkit evals report                              # print the latest matrix
+```
+
+Five suites ship: `doc-qa` (retrieval hit, keyword and citation checks),
+`triage` (twelve items with the score range you would give them, scored with
+the digest's own prompt), and three agent suites (`assistant`, `task-runner`,
+`dataset-firstlook`) whose cases are scripted inputs with cheap checks: which
+tools were called, what the answer must contain, how many steps it may take.
+Cases marked `network: true` are skipped with `--offline`. The matrix writes
+`evals/reports/<stamp>-matrix.md`: pass rate, seconds per case and estimated
+cost per suite per profile, which is the table to look at before moving a
+job from a local model to a cloud one or back. No judge model is involved, so
+the same checks run identically on every provider.
+
+## Use from Claude Code, Cursor or Open WebUI
+
+The suite runs as an MCP server (stdio) and as an OpenAI-compatible API, so
+other programs call the agents without custom code.
+
+```bash
+# Claude Code: one line, then "ask the documents what ..." works inside Claude Code
+claude mcp add agentkit -- uv run --directory /path/to/agent_template agentkit serve mcp
+
+# Claude Desktop or Cursor: add to their MCP config
+# {"mcpServers": {"agentkit": {"command": "uv", "args": ["run", "--directory", "/path/to/agent_template", "agentkit", "serve", "mcp"]}}}
+
+# Open WebUI, LibreChat, Continue or any OpenAI-compatible client
+uv run agentkit serve api                                 # http://127.0.0.1:8765/v1, each agent is a "model"
+curl -s localhost:8765/v1/models | jq '.data[].id'
+curl -s localhost:8765/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"doc-qa","messages":[{"role":"user","content":"What did I read about readback monitoring?"}]}'
+```
+
+MCP tools: `ask_docs`, `search_docs`, `list_docs`, `run_agent`, `list_agents`,
+`paper_note`, `list_notes`, `research`, `remember`; notes and digests are
+exposed as resources. The API serves `/v1/models`, `/v1/chat/completions`
+(streaming included) and `/health`. Gated tools (run_python, write_file,
+remember) are refused in these unattended modes unless you start the server
+with `--yes`. Binding the API beyond localhost needs `AGENTKIT_API_KEY`, which
+clients then send as a bearer token. Both servers log runs under `runs/` like
+the CLI does.
+
 ## Layout
 
 ```
@@ -204,7 +253,8 @@ memory/profile.md         injected into every system prompt; `remember` appends 
 digests/                  weekly digests; digests/research/ holds research briefs
 notes/                    save_note output; notes/papers/ holds paper notes; all indexed for search
 reports/firstlook/        dataset reports and starter notebooks (gitignored)
-evals/doc-qa/             questions.yaml; reports land in evals/reports/
+evals/<suite>/            doc-qa/questions.yaml, triage/cases.yaml, agent suites' cases.yaml; data/ holds a synthetic CSV
+evals/reports/            per-suite JSON reports (gitignored) and <stamp>-matrix.md tables (tracked)
 scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh, launchd plist template
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
 src/agentkit/harness/     loop, tool registry, run logs
@@ -215,7 +265,8 @@ src/agentkit/mcp/         MCP client (stdio + Streamable HTTP), config, registry
 src/agentkit/tasks/       firstlook and papernotes pipelines
 src/agentkit/rag/         parse, chunk, embed, store, retrieve, rerank, answer, ingest
 src/agentkit/watch/       sources, items, seen, triage, digest, pipeline, research, fetch
-src/agentkit/evals/       eval runners
+src/agentkit/evals/       doc_qa, agents, triage_eval runners and the matrix
+src/agentkit/serve/       MCP server (stdio) and OpenAI-compatible API over one Services object
 data/                     LanceDB index, agentkit.sqlite, workspace/ for run_python (gitignored)
 runs/                     JSONL logs per run (gitignored)
 ```
@@ -226,7 +277,7 @@ The default already is local. To prove nothing else depends on Anthropic:
 
 ```bash
 grep -rn "import anthropic" src/ | grep -v "llm/anthropic.py"   # must print nothing
-AGENT_PROVIDER=local-agent uv run agentkit evals run doc-qa
+AGENT_PROVIDER=local-agent uv run agentkit evals matrix --offline
 ```
 
 To use Claude later: `ant auth login` (or `ANTHROPIC_API_KEY`), then
@@ -262,6 +313,9 @@ To use Claude later: `ant auth login` (or `ANTHROPIC_API_KEY`), then
   it stays empty, check the feed by hand; some publishers leave stale feeds online.
 - Web search returns nothing: `ddgs` is occasionally rate limited; rerun, or use
   `--no-web` to rely on arXiv alone.
+- Open WebUI lists no agentkit models: the connection URL must end in `/v1`
+  (`http://host.docker.internal:8765/v1` from Docker), and if `AGENTKIT_API_KEY`
+  is set the same value goes in the connection's key field.
 - `mcp github: MCP server refused the credentials (HTTP 401)`: run `gh auth login`,
   or put a fine-grained personal access token in `.env` as `GITHUB_TOKEN=...`.
 - `run_python` says a package is missing: `scripts/sandbox_setup.sh seaborn` adds

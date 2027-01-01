@@ -370,6 +370,10 @@ def doctor() -> None:
     n_notes = len(_list_notes(root))
     if n_notes:
         good(f"notes: {n_notes} under notes/ (agentkit notes index adds new ones to the search index)")
+    from .evals.matrix import discover_suites
+
+    suites = discover_suites(root)
+    (good if suites else warn)(f"eval suites: {', '.join(suites) or 'none'} (agentkit evals matrix)")
 
     # Field watcher
     from .watch.config import load_watch_config
@@ -595,7 +599,8 @@ def ask(
 ) -> None:
     """Answer a question from the indexed documents, with checked citations."""
     root = _bootstrap()
-    from .rag.answer import answer_whole_document, answer_with_passages, fits_context, format_passages
+    from .rag.answer import format_passages
+    from .rag.ask import ask_documents
     from .rag.service import get_rag_service
 
     try:
@@ -605,7 +610,6 @@ def ask(
             prof = replace(prof, model=model)
         provider = make_provider(prof)
         svc = get_rag_service(root, with_reranker=not no_rerank)
-        doc_ids = svc.resolve_doc_ids(doc)
     except ConfigError as e:
         _fail(str(e))
         return
@@ -614,30 +618,15 @@ def ask(
     log = RunLog(root, "ask", prof.name)
     log.write("request", question=question, doc=doc, k=k, whole=whole)
     started = time.monotonic()
-
-    use_whole = False
-    target = None
-    if doc_ids and len(doc_ids) == 1:
-        target = svc.store.get_doc(doc_ids[0]) or {}
-        fits = fits_context(int(target.get("n_chars", 0)), prof.context_window, svc.cfg.whole_doc_fraction)
-        use_whole = whole is True or (whole is None and fits)
-        if whole is True and not fits:
-            console.print("[yellow]warning: the document probably exceeds the model's context; trying anyway[/yellow]")
-    elif whole is True:
-        _fail("--whole needs --doc matching exactly one document")
-        return
-
     try:
-        if use_whole:
-            pages = svc.store.get_pages(target["doc_id"])
-            ans = answer_whole_document(question, target, pages, provider, extra_context=memory)
-        else:
-            hits = svc.retriever.search(question, k=k or svc.cfg.top_k, doc_ids=doc_ids)
-            log.write(
-                "retrieval",
-                hits=[{"id": h.id, "page": h.chunk["page_start"], "rerank": h.rerank_score, "rrf": round(h.score, 5)} for h in hits],
-            )
-            ans = answer_with_passages(question, hits, provider, extra_context=memory)
+        ans = ask_documents(
+            question, svc, provider, context_window=prof.context_window, doc=doc, k=k, whole=whole, extra_context=memory,
+            on_retrieval=lambda hits: log.write("retrieval", hits=hits),
+            on_warning=lambda w: console.print(f"[yellow]warning: {w}[/yellow]"),
+        )
+    except ConfigError as e:
+        _fail(str(e))
+        return
     except Exception as e:  # noqa: BLE001 - surface provider/store errors
         log.write("error", error=f"{type(e).__name__}: {e}")
         _fail(f"{type(e).__name__}: {e}")
@@ -667,65 +656,220 @@ def ask(
 
 # ----------------------------------------------------------------------- evals
 
-evals_app = typer.Typer(help="Run evaluation sets against a model profile.", no_args_is_help=True)
+evals_app = typer.Typer(help="Evaluate the agents: one suite, or every suite against every model profile.", no_args_is_help=True)
 app.add_typer(evals_app, name="evals")
+
+
+def _mark(v: bool | None) -> str:
+    return "[green]✓[/green]" if v else ("[red]✗[/red]" if v is False else "[dim]-[/dim]")
+
+
+@evals_app.command("suites")
+def evals_suites() -> None:
+    """List the eval suites under evals/ with their case counts."""
+    root = _bootstrap()
+    from .evals.matrix import discover_suites
+
+    table = Table(title="Eval suites")
+    for col in ("suite", "kind", "cases", "file"):
+        table.add_column(col)
+    for name in discover_suites(root):
+        folder = root / "evals" / name
+        if (folder / "questions.yaml").exists():
+            from .evals.doc_qa import load_cases
+
+            _, cases = load_cases(folder / "questions.yaml")
+            table.add_row(name, "doc-qa", str(len(cases)), f"evals/{name}/questions.yaml")
+        elif name == "triage":
+            from .evals.triage_eval import load_triage_cases
+
+            _, cases = load_triage_cases(folder / "cases.yaml")
+            table.add_row(name, "triage", str(len(cases)), f"evals/{name}/cases.yaml")
+        else:
+            from .evals.agents import load_suite
+
+            suite = load_suite(folder / "cases.yaml", name)
+            table.add_row(name, f"agent ({suite.agent})", str(len(suite.cases)), f"evals/{name}/cases.yaml")
+    console.print(table)
 
 
 @evals_app.command("run")
 def evals_run(
-    name: str = typer.Argument("doc-qa", help="Eval set under evals/<name>/questions.yaml"),
+    name: str = typer.Argument("doc-qa", help="Suite under evals/ (see: agentkit evals suites)"),
     profile: str | None = typer.Option(None, "--profile", "-p"),
     model: str | None = typer.Option(None, "--model"),
-    retrieval_only: bool = typer.Option(False, "--retrieval-only", help="Score retrieval only, no answers"),
-    no_rerank: bool = typer.Option(False, "--no-rerank"),
+    retrieval_only: bool = typer.Option(False, "--retrieval-only", help="doc-qa: score retrieval only, no answers"),
+    no_rerank: bool = typer.Option(False, "--no-rerank", help="doc-qa: skip the reranker"),
+    offline: bool = typer.Option(False, "--offline", help="Skip cases that need the network"),
 ) -> None:
-    """Run an eval set and save a JSON report under evals/reports/."""
+    """Run one eval suite and save a JSON report under evals/reports/."""
     root = _bootstrap()
-    if name != "doc-qa":
-        _fail(f"unknown eval set '{name}' (available: doc-qa)")
-        return
-    from .evals.doc_qa import load_cases, run_eval, save_report, summarize
-    from .rag.service import get_rag_service
+    from .evals.matrix import discover_suites
 
-    cases_path = root / "evals" / name / "questions.yaml"
-    if not cases_path.exists():
-        _fail(f"missing {cases_path.relative_to(root)}")
+    if name not in discover_suites(root):
+        _fail(f"unknown eval suite '{name}' (available: {', '.join(discover_suites(root)) or 'none'})")
         return
-    k, cases = load_cases(cases_path)
     try:
-        svc = get_rag_service(root, with_reranker=not no_rerank)
-        provider = None
-        label = "retrieval-only"
-        if not retrieval_only:
-            prof = resolve_profile(load_models(root), None, profile)
-            if model:
-                prof = replace(prof, model=model)
-            provider = make_provider(prof)
-            label = prof.name + (f"-{model}" if model else "")
+        prof = resolve_profile(load_models(root), None, profile)
+        if model:
+            prof = replace(prof, model=model)
+        provider = None if (retrieval_only and name == "doc-qa") else make_provider(prof)
     except ConfigError as e:
         _fail(str(e))
         return
-    if no_rerank:
-        label += "-norerank"
+    label = ("retrieval-only" if provider is None else prof.name + (f"-{model}" if model else "")).replace("/", "_").replace(":", "-")
 
-    def mark(v: bool | None) -> str:
-        return "[green]✓[/green]" if v else ("[red]✗[/red]" if v is False else "[dim]-[/dim]")
+    if name == "doc-qa":
+        from .evals.doc_qa import load_cases, run_eval, save_report, summarize
+        from .rag.service import get_rag_service
 
-    def on_case(r) -> None:  # noqa: ANN001
-        console.print(f"{mark(r.retrieval_hit)} retr {mark(r.keyword_pass)} kw {mark(r.citations_pass)} cite {r.seconds:>6.1f}s  {r.q[:72]}")
-        if r.retrieval_hit is False:
-            console.print(f"      [dim]top: {', '.join(r.top[:4])}[/dim]")
-        if r.keyword_pass is False or r.citations_pass is False:
-            console.print(f"      [dim]answer: {r.answer[:220].replace(chr(10), ' ')}[/dim]")
+        k, cases = load_cases(root / "evals" / name / "questions.yaml")
+        svc = get_rag_service(root, with_reranker=not no_rerank)
+        if no_rerank:
+            label += "-norerank"
 
-    results = run_eval(cases, svc, provider, k, on_case=on_case)
-    summary = summarize(results)
-    report = save_report(root, name, label.replace("/", "_").replace(":", "-"), results, summary)
-    console.print(
-        f"\n[bold]n={summary['n']} retrieval={summary['retrieval_hit_rate']} keywords={summary['keyword_pass_rate']} "
-        f"citations={summary['citation_pass_rate']} mean={summary['mean_seconds']}s[/bold]"
-    )
+        def on_case(r) -> None:  # noqa: ANN001
+            console.print(f"{_mark(r.retrieval_hit)} retr {_mark(r.keyword_pass)} kw {_mark(r.citations_pass)} cite {r.seconds:>6.1f}s  {r.q[:72]}")
+            if r.retrieval_hit is False:
+                console.print(f"      [dim]top: {', '.join(r.top[:4])}[/dim]")
+            if r.keyword_pass is False or r.citations_pass is False:
+                console.print(f"      [dim]answer: {r.answer[:220].replace(chr(10), ' ')}[/dim]")
+
+        results = run_eval(cases, svc, provider, k, on_case=on_case)
+        summary = summarize(results)
+        report = save_report(root, name, label, results, summary)
+        console.print(
+            f"\n[bold]n={summary['n']} retrieval={summary['retrieval_hit_rate']} keywords={summary['keyword_pass_rate']} "
+            f"citations={summary['citation_pass_rate']} mean={summary['mean_seconds']}s[/bold]"
+        )
+    elif name == "triage":
+        from .evals.triage_eval import load_triage_cases, run_triage_eval, save_triage_report, summarize_triage
+        from .watch.config import load_watch_config
+
+        assert provider is not None
+        batch, cases = load_triage_cases(root / "evals" / name / "cases.yaml")
+        wcfg = load_watch_config(root)
+        results, usage, seconds = run_triage_eval(cases, wcfg.topics, load_memory_profile(root), provider, batch_size=batch, effort=wcfg.triage_effort)
+        for r in results:
+            console.print(f"{_mark(r.passed)} {str(r.score):>4} want {r.expect[0]}-{r.expect[1]:<2} {r.title[:70]}" + (f"  [dim]{r.why[:60]}[/dim]" if not r.passed and r.why else ""))
+        summary = summarize_triage(results, usage, seconds)
+        report = save_triage_report(root, label, results, summary)
+        console.print(f"\n[bold]n={summary['n']} pass={summary['pass_rate']} unscored={summary['unscored']} mean_out_of_range={summary['mean_out_of_range']} {seconds}s[/bold]")
+    else:
+        from .evals.agents import load_suite, run_agent_suite, save_agent_report, summarize_agent_results
+
+        assert provider is not None
+        suite = load_suite(root / "evals" / name / "cases.yaml", name)
+
+        def on_agent_case(r) -> None:  # noqa: ANN001
+            if r.skipped:
+                console.print(f"[dim]-[/dim] skip  {r.name} (needs network)")
+                return
+            failed = [k for k, v in r.checks.items() if not v]
+            console.print(f"{_mark(r.passed)} {r.seconds:>6.1f}s steps={r.steps} tools={','.join(r.tools_called) or '-'}  {r.name}" + (f"  [red]{','.join(failed)}[/red]" if failed else ""))
+            if not r.passed:
+                console.print(f"      [dim]{(r.error or r.answer)[:240].replace(chr(10), ' ')}[/dim]")
+
+        results = run_agent_suite(suite, root, provider, default_registry, memory_profile=load_memory_profile(root), offline=offline, on_case=on_agent_case)
+        summary = summarize_agent_results(results)
+        report = save_agent_report(root, name, label, results, summary)
+        console.print(f"\n[bold]n={summary['n']} pass={summary['pass_rate']} mean={summary['mean_seconds']}s steps={summary['mean_steps']} cost≈${summary['cost_usd']:.4f}[/bold]")
     console.print(f"[dim]report: {report.relative_to(root)}[/dim]")
+
+
+@evals_app.command("matrix")
+def evals_matrix(
+    suites: str | None = typer.Option(None, "--suites", "-s", help="Comma-separated suites (default: all under evals/)"),
+    profiles: str | None = typer.Option(None, "--profiles", "-p", help="Comma-separated model profiles (default: the default profile)"),
+    offline: bool = typer.Option(False, "--offline", help="Skip cases that need the network"),
+    quiet: bool = typer.Option(False, "--quiet", "-q"),
+) -> None:
+    """Run every suite against every profile and write a Markdown table (pass rate, latency, cost)."""
+    root = _bootstrap()
+    from .evals.matrix import discover_suites, render_matrix, run_matrix, save_matrix
+
+    models = load_models(root)
+    suite_names = [s.strip() for s in suites.split(",") if s.strip()] if suites else discover_suites(root)
+    profile_names = [p.strip() for p in profiles.split(",") if p.strip()] if profiles else [models.default_profile]
+    unknown = [s for s in suite_names if s not in discover_suites(root)]
+    if unknown:
+        _fail(f"unknown suites: {', '.join(unknown)} (available: {', '.join(discover_suites(root))})")
+        return
+    for p in profile_names:
+        try:
+            models.get(p)
+        except ConfigError as e:
+            _fail(str(e))
+            return
+    console.print(f"[dim]suites={suite_names} profiles={profile_names}{' offline' if offline else ''}[/dim]")
+    report = run_matrix(root, suite_names, profile_names, models, default_registry, make_provider=make_provider, offline=offline, progress=_progress_printer(quiet))
+    md, js = save_matrix(root, report)
+    console.print()
+    console.print(render_matrix(report), markup=False, highlight=False)
+    console.print(f"[dim]{report.seconds:.0f}s · {md.relative_to(root)} · {js.relative_to(root)}[/dim]")
+
+
+@evals_app.command("report")
+def evals_report(path: Path | None = typer.Argument(None, help="A matrix .md under evals/reports (default: the latest)")) -> None:
+    """Print the latest model matrix."""
+    root = _bootstrap()
+    if path is None:
+        candidates = sorted((root / "evals" / "reports").glob("*-matrix.md"))
+        if not candidates:
+            _fail("no matrix yet: agentkit evals matrix")
+            return
+        path = candidates[-1]
+    console.print(path.read_text(encoding="utf-8"), markup=False, highlight=False)
+
+
+# ----------------------------------------------------------------------- serve
+
+serve_app = typer.Typer(help="Expose the agents to other programs (MCP for Claude Code and Cursor, an OpenAI-compatible API for chat UIs).", no_args_is_help=True)
+app.add_typer(serve_app, name="serve")
+
+
+@serve_app.command("mcp")
+def serve_mcp(
+    profile: str | None = typer.Option(None, "--profile", "-p", help="Model profile for every agent"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve gated tools (run_python, write_file, remember) without asking"),
+) -> None:
+    """Run as an MCP server over stdio. Add to Claude Code with: claude mcp add agentkit -- uv run --directory <this folder> agentkit serve mcp"""
+    root = _bootstrap()
+    from .serve import Services
+    from .serve.mcp_server import McpServer, serve_stdio
+
+    try:
+        services = Services.open(root, profile=profile, approve_all=yes)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    info = services.describe()
+    err.print(f"[dim]agentkit mcp: profile={info['default_profile']} model={info['model']} agents={services.agent_names()}[/dim]")
+    serve_stdio(McpServer(services))
+
+
+@serve_app.command("api")
+def serve_api(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address (0.0.0.0 exposes it to the network; set AGENTKIT_API_KEY then)"),
+    port: int = typer.Option(8765, "--port"),
+    profile: str | None = typer.Option(None, "--profile", "-p", help="Model profile for every agent"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Approve gated tools without asking"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="No request log"),
+) -> None:
+    """Run an OpenAI-compatible API: each agent is a model. Point Open WebUI at http://HOST:PORT/v1."""
+    root = _bootstrap()
+    from .serve import Services
+    from .serve.openai_api import make_server, serve_forever
+
+    try:
+        services = Services.open(root, profile=profile, approve_all=yes)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    if host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("AGENTKIT_API_KEY"):
+        err.print("[yellow]warning: binding beyond localhost without AGENTKIT_API_KEY; anyone on the network can run your agents[/yellow]")
+    server = make_server(services, host, port, quiet=quiet)
+    serve_forever(server)
 
 
 # ----------------------------------------------------------------------- watch

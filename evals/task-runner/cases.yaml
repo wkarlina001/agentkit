@@ -1,0 +1,37 @@
+# task-runner suite: look-before-you-act on this repository's own files, plus one GitHub
+# case that needs the network (skipped with --offline).
+agent: task-runner
+max_wall_seconds: 420
+cases:
+  - name: list-agent-files
+    input: "List the YAML files in the folder config/agents and tell me how many there are and their names."
+    expect_tools: [list_dir]
+    expect_contains: ["doc-qa", "task-runner"]
+    max_steps: 4
+
+  - name: read-readme-title
+    input: "Read the first 5 lines of README.md and tell me the project name in the title line."
+    expect_tools: [read_file]
+    expect_contains: ["agentkit"]
+    max_steps: 4
+
+  - name: find-definition
+    input: "Search the src folder for the function definition 'def needs_confirmation' and tell me which file defines it."
+    expect_tools: [search_files]
+    expect_contains: ["loop.py"]
+    max_steps: 4
+
+  - name: python-arithmetic
+    input: "Use run_python to compute the sum of the squares of the integers from 1 to 20 and report the number."
+    expect_tools: [run_python]
+    expect_contains: ["2870"]
+    auto_approve: true
+    max_steps: 4
+
+  - name: github-issue
+    input: "Read GitHub issue number 1 in the repository anthropics/anthropic-sdk-python and tell me its title and whether it is open or closed."
+    expect_tools: [github_issue_read]
+    expect_contains: ["API key"]
+    expect_any: ["closed", "open"]
+    network: true
+    max_steps: 4

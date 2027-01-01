@@ -260,6 +260,26 @@ As built (Phase 3):
   forget; the `paper-notes` agent writes notes and recalls them through `list_notes` and
   `query_docs`. Notes and papers share one index, so doc-qa needs no change.
 
+### 4.7 Evals and integration (as built, Phase 5)
+
+- Suites under `evals/<name>/`: `doc-qa/questions.yaml` (retrieval, keyword and citation
+  checks), `triage/cases.yaml` (items with the score range the user would give; scored by the
+  digest's own `triage()`), and agent suites (`assistant`, `task-runner`, `dataset-firstlook`)
+  whose cases are scripted inputs with deterministic checks (`expect_tools`, `expect_contains`,
+  `expect_any`, `expect_regex`, `max_steps`, `expect_no_tools`). No judge model: the same checks
+  run identically on every provider. `network: true` cases are skipped with `--offline`.
+- `evals/matrix.py` runs every suite against every profile and writes a Markdown table plus
+  JSON under `evals/reports/`: pass rate, seconds per case, token counts and estimated cost. One
+  broken cell becomes an error entry, never a crashed run.
+- `serve/core.py` holds one `Services` object (config, cached providers per profile, MCP
+  connections, run logs) that both servers use. `serve/mcp_server.py` is a small stdio MCP server
+  (protocol 2025-06-18, tools + resources) written against the same framing as the client in
+  `mcp/`; `serve/openai_api.py` is a standard-library HTTP server where each agent is a model
+  (`/v1/models`, `/v1/chat/completions` with streaming, `/health`, optional bearer token). Gated
+  tools stay refused in these unattended modes unless the server is started with `--yes`.
+- No UI was built: Open WebUI, LibreChat and Continue all speak the OpenAI API, and Claude Code,
+  Claude Desktop and Cursor speak MCP, so the suite stays UI-independent as §3 intended.
+
 ## 5. The agents
 
 | Agent | Purpose | Tools | Default profile | Local feasibility |

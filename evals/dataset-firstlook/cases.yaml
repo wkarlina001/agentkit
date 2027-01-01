@@ -1,0 +1,24 @@
+# dataset-firstlook suite on evals/data/flights.csv (synthetic; evals/data/make_flights.py).
+# Planted: 12 duplicate rows, a constant column `unit`, lowercase variants in `origin`,
+# target `is_delayed` leaked by `delay_min` and `delay_bucket`, `load_copy` = 3 * load.
+agent: dataset-firstlook
+max_wall_seconds: 420
+cases:
+  - name: profile-target-and-leakage
+    input: "Profile evals/data/flights.csv. Which column is the likely target, and which columns are leakage suspects?"
+    expect_tools: [profile_dataset]
+    expect_contains: ["is_delayed", "delay_min"]
+    max_steps: 3
+
+  - name: profile-duplicates
+    input: "Profile evals/data/flights.csv and tell me how many duplicate rows it has and which column is constant."
+    expect_tools: [profile_dataset]
+    expect_contains: ["12", "unit"]
+    max_steps: 3
+
+  - name: pandas-followup
+    input: "For evals/data/flights.csv, use run_python to count the distinct origin airports when upper and lower case codes are treated as the same airport. Report the number."
+    expect_tools: [run_python]
+    expect_contains: ["3"]
+    auto_approve: true
+    max_steps: 5

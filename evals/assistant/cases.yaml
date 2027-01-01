@@ -1,0 +1,27 @@
+# Smoke suite for the plain assistant: does the model call a tool when asked and answer
+# directly when not? Cheap, offline, runs on every profile.
+agent: assistant
+max_wall_seconds: 240
+cases:
+  - name: ping-tool
+    input: "Call the ping tool with the message 'hello eval' and tell me exactly what it returned."
+    expect_tools: [ping]
+    expect_contains: ["hello eval"]
+    max_steps: 3
+
+  - name: time-tool
+    input: "What is the current date in the Europe/Paris timezone? Use a tool."
+    expect_tools: [now]
+    expect_regex: "20\\d\\d"
+    max_steps: 3
+
+  - name: no-tool-arithmetic
+    input: "Without using any tool: what is 17 times 3? Answer with the number only."
+    expect_no_tools: true
+    expect_contains: ["51"]
+    max_steps: 2
+
+  - name: notes-listing
+    input: "List my saved notes."
+    expect_tools: [list_notes]
+    max_steps: 3

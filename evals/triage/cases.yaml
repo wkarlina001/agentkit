@@ -1,0 +1,64 @@
+# Triage suite: items with the score range the user would give them, against the topics in
+# config/sources.yaml and memory/profile.md. Uses the digest's own prompt and settings, so the
+# pass rate says whether a model can run the weekly watcher.
+batch_size: 10
+items:
+  - title: "Operational, Psychological and Ethical Requirements for Human Oversight of AI in Air Traffic Control"
+    summary: "Requirements for human oversight of AI systems in ATC, derived from EASA guidance and controller interviews in the LOKI project."
+    source: openalex
+    expect: [8, 10]
+
+  - title: "SCOPE: A Lightweight-training LLM Framework for Air Traffic Control Readback Monitoring"
+    summary: "An LLM framework detecting and correcting anomalous pilot readbacks with open-set classification and in-context learning, evaluated on ATCO2."
+    source: arxiv
+    expect: [8, 10]
+
+  - title: "EviMap: Measured Evidence as Memory for Self-Improving LLM Agent Harnesses"
+    summary: "A memory layer that records measured evidence from tool runs so agent harnesses improve across tasks."
+    source: arxiv
+    expect: [7, 10]
+
+  - title: "When a Second Look Helps Tool-Using Agents: Timing and Information in Pre-Execution Checks"
+    summary: "Studies when a verification step before tool execution improves reliability of LLM agents."
+    source: arxiv
+    expect: [7, 10]
+
+  - title: "Robustness Analysis and Critical Nodes Detection of the European Air Sector Network"
+    summary: "Network science analysis of European airspace sectors, identifying nodes whose disruption degrades capacity most."
+    source: openalex
+    expect: [5, 9]
+
+  - title: "Lufthansa cabin crew reject labor deal despite promise of 1,000 new jobs"
+    summary: "Union members voted against the proposed collective agreement."
+    source: rss
+    expect: [0, 3]
+
+  - title: "Characteristics of airborne microplastic pollution and inhalation exposure assessment in urban areas"
+    summary: "Measurement campaign of microplastic particles in city air and estimated inhalation doses."
+    source: openalex
+    expect: [0, 2]
+
+  - title: "Ask HN: Is leasing a Mac Studio with 256GB RAM the best AI subscription?"
+    summary: "Discussion of local inference hardware costs versus cloud subscriptions."
+    source: hn
+    expect: [1, 5]
+
+  - title: "PREreview of 'A hybrid graph-based machine learning model for predicting delivery times in supply chain logistics'"
+    summary: "Peer review of a logistics delivery-time prediction paper."
+    source: openalex
+    expect: [0, 4]
+
+  - title: "How Google builds a data center supply chain AI platform with ADK and MCP"
+    summary: "Engineering post on an internal agent platform built with the Agent Development Kit and Model Context Protocol."
+    source: hn
+    expect: [5, 9]
+
+  - title: "FAA extends Cuba flight ban as disruption spreads across the Caribbean"
+    summary: "Regulatory news on airspace restrictions."
+    source: rss
+    expect: [0, 4]
+
+  - title: "Fine-Tuning Large Language Models for Cooperative Tactical Deconfliction of Small Unmanned Aerial Systems"
+    summary: "LLMs fine-tuned to propose separation manoeuvres for drones in low-altitude airspace."
+    source: arxiv
+    expect: [7, 10]
