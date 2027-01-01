@@ -1,16 +1,27 @@
 #!/usr/bin/env bash
-# Install the weekly field-watcher job as a macOS launchd user agent.
-#   scripts/install_launchd.sh              # Monday 08:30 (override: WEEKDAY=3 HOUR=9 MINUTE=0 ...)
-#   scripts/install_launchd.sh --uninstall
+# Install an agentkit job as a macOS launchd user agent.
+#   scripts/install_launchd.sh               # weekly field digest (watch), Monday 08:30
+#   scripts/install_launchd.sh evals         # weekly live evals with a notification, Sunday 21:00
+#   WEEKDAY=3 HOUR=9 MINUTE=0 scripts/install_launchd.sh [watch|evals]
+#   scripts/install_launchd.sh [watch|evals] --uninstall
 # Ollama must be running at that time: `brew services start ollama` keeps it up across logins.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LABEL=com.agentkit.watch
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
+JOB=watch
+UNINSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    watch|evals) JOB="$arg" ;;
+    --uninstall) UNINSTALL=1 ;;
+    *) echo "usage: $0 [watch|evals] [--uninstall]" >&2; exit 1 ;;
+  esac
+done
+LABEL="com.agentkit.$JOB"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
-if [[ "${1:-}" == "--uninstall" ]]; then
+if [[ "$UNINSTALL" == 1 ]]; then
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
   rm -f "$PLIST"
   echo "removed $PLIST"
@@ -23,9 +34,13 @@ if [[ -z "$UV" ]]; then
   exit 1
 fi
 
-WEEKDAY="${WEEKDAY:-1}"   # 0 = Sunday ... 6 = Saturday
-HOUR="${HOUR:-8}"
-MINUTE="${MINUTE:-30}"
+case "$JOB" in
+  watch) D_WEEKDAY=1; D_HOUR=8;  D_MINUTE=30 ;;   # Monday morning
+  evals) D_WEEKDAY=0; D_HOUR=21; D_MINUTE=0  ;;   # Sunday evening: the matrix takes 20 to 40 minutes
+esac
+WEEKDAY="${WEEKDAY:-$D_WEEKDAY}"   # 0 = Sunday ... 6 = Saturday
+HOUR="${HOUR:-$D_HOUR}"
+MINUTE="${MINUTE:-$D_MINUTE}"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$ROOT/runs"
 sed -e "s|__ROOT__|$ROOT|g" \
@@ -37,6 +52,6 @@ sed -e "s|__ROOT__|$ROOT|g" \
 
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 launchctl bootstrap "$DOMAIN" "$PLIST"
-echo "installed $PLIST: weekday $WEEKDAY at $(printf '%02d:%02d' "$HOUR" "$MINUTE")"
+echo "installed $PLIST ($JOB): weekday $WEEKDAY at $(printf '%02d:%02d' "$HOUR" "$MINUTE")"
 echo "run it now:   launchctl kickstart -k $DOMAIN/$LABEL"
-echo "log:          $ROOT/runs/launchd-watch.log"
+echo "log:          $ROOT/runs/launchd-$JOB.log"

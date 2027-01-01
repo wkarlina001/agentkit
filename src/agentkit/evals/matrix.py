@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -213,3 +213,55 @@ def save_matrix(root: Path, report: MatrixReport) -> tuple[Path, Path]:
     md.write_text(render_matrix(report), encoding="utf-8")
     js.write_text(json.dumps(asdict(report), indent=2, ensure_ascii=False), encoding="utf-8")
     return md, js
+
+
+# ------------------------------------------------------------ week-over-week
+
+
+def load_matrix(path: Path) -> MatrixReport:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    cell_names = {f.name for f in fields(Cell)}
+    cells = [Cell(**{k: v for k, v in c.items() if k in cell_names}) for c in data.pop("cells", [])]
+    names = {f.name for f in fields(MatrixReport)} - {"cells"}
+    return MatrixReport(cells=cells, **{k: v for k, v in data.items() if k in names})
+
+
+def previous_matrix(root: Path, *, before: Path | None = None) -> Path | None:
+    """The newest matrix JSON under evals/reports, other than `before` (the one just written)."""
+    files = sorted((root / "evals" / "reports").glob("*-matrix.json"))
+    if before is not None:
+        files = [f for f in files if f.name != before.name]
+    return files[-1] if files else None
+
+
+def compare_matrices(prev: MatrixReport, cur: MatrixReport, *, threshold: float = 0.05) -> list[str]:
+    """What moved between two matrices, per suite × profile: pass rate by at least `threshold`,
+    an error that appeared or cleared, a cell that is new."""
+    changes: list[str] = []
+    for c in cur.cells:
+        label = f"{c.suite} × {c.profile}"
+        p = prev.cell(c.suite, c.profile)
+        if p is None:
+            changes.append(f"{label}: new, {_pct(c.pass_rate)}")
+        elif c.error and not p.error:
+            changes.append(f"{label}: error: {c.error[:80]}")
+        elif p.error and not c.error:
+            changes.append(f"{label}: error cleared, now {_pct(c.pass_rate)}")
+        elif c.pass_rate is not None and p.pass_rate is not None and abs(c.pass_rate - p.pass_rate) >= threshold:
+            changes.append(f"{label}: {_pct(p.pass_rate)} → {_pct(c.pass_rate)}")
+    return changes
+
+
+def matrix_notification(report: MatrixReport, changes: list[str]) -> tuple[str, str]:
+    """(title, body) for a system notification after a scheduled run; the body stays short."""
+    below = [c for c in report.cells if c.error or (c.pass_rate is not None and c.pass_rate < 1)]
+    title = "agentkit evals: " + ("all suites pass" if not below else f"{len(below)} of {len(report.cells)} below 100%")
+    one_profile = len(report.profiles) == 1
+    parts = []
+    for c in report.cells:
+        name = c.suite if one_profile else f"{c.suite}/{c.profile}"
+        parts.append(f"{name} {'error' if c.error else _pct(c.pass_rate)}")
+    body = "; ".join(parts)
+    if changes:
+        body = "Changed: " + "; ".join(changes[:3]) + ". " + body
+    return title, body[:400]

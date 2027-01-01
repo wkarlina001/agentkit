@@ -38,6 +38,20 @@ class SourceSpec:
         return self.name or f"{self.kind}: {self.query or self.url}"
 
 
+# Research briefs: pages from these hosts are read first (publishers, authorities, primary
+# sources) and these last (mirrors that block bots or copy others' work). Host suffix match.
+# Override both lists under `research:` in config/sources.yaml.
+DEFAULT_PREFER_DOMAINS = [
+    "arxiv.org", "doi.org", "ieeexplore.ieee.org", "dl.acm.org", "sciencedirect.com", "springer.com",
+    "nature.com", "mdpi.com", "wiley.com", "tandfonline.com", "aiaa.org", "eurocontrol.int", "sesarju.eu",
+    "faa.gov", "easa.europa.eu", "icao.int", "skybrary.aero", "nasa.gov", "github.com", "docs.python.org",
+]
+DEFAULT_DEMOTE_DOMAINS = [
+    "researchgate.net", "academia.edu", "grokipedia.com", "scribd.com", "studocu.com", "coursehero.com",
+    "pinterest.com", "quora.com",
+]
+
+
 @dataclass
 class WatchConfig:
     lookback_days: int = 7
@@ -51,6 +65,8 @@ class WatchConfig:
     topics: list[Topic] = field(default_factory=list)
     sources: list[SourceSpec] = field(default_factory=list)
     deliveries: list[DeliverySpec] = field(default_factory=list)
+    prefer_domains: list[str] = field(default_factory=lambda: list(DEFAULT_PREFER_DOMAINS))
+    demote_domains: list[str] = field(default_factory=lambda: list(DEFAULT_DEMOTE_DOMAINS))
 
     def topic_ids(self) -> list[str]:
         return [t.id for t in self.topics]
@@ -115,10 +131,17 @@ def parse_watch_config(raw: dict[str, Any]) -> WatchConfig:
             raise ConfigError(f"deliver '{spec.label()}': unknown format '{spec.format}' (known: {', '.join(FORMATS)})")
         deliveries.append(spec)
 
-    top = {k: v for k, v in raw.items() if k not in ("topics", "sources", "deliver")}
+    research = raw.get("research") or {}
+    if not isinstance(research, dict):
+        raise ConfigError("research: must be a mapping (prefer_domains, demote_domains)")
+
+    top = {k: v for k, v in raw.items() if k not in ("topics", "sources", "deliver", "research")}
     cfg = WatchConfig(**_pick(top, WatchConfig), topics=topics, sources=sources, deliveries=deliveries)
     if cfg.triage_effort in ("", "null"):
         cfg.triage_effort = None
+    for key in ("prefer_domains", "demote_domains"):
+        if key in research:
+            setattr(cfg, key, [str(d).strip().lower() for d in (research[key] or []) if str(d).strip()])
     return cfg
 
 

@@ -21,7 +21,7 @@ import feedparser
 import httpx
 
 from .config import SourceSpec
-from .items import Item, normalize_doi
+from .items import Item, normalize_doi, normalize_title
 
 USER_AGENT = "agentkit/0.1 (local research digest)"
 ARXIV_API = "https://export.arxiv.org/api/query"
@@ -310,6 +310,61 @@ def fetch_openalex(spec: SourceSpec, since: datetime, client: httpx.Client) -> l
         params["mailto"] = os.environ["OPENALEX_MAILTO"]
     data = _get_json(client, OPENALEX_API, params)
     return parse_openalex(data, topic=spec.topic, source_name=spec.label(), since=since)
+
+
+# ------------------------------------------------------------- lookup by title
+
+
+def title_matches(a: str, b: str) -> bool:
+    """Same paper, allowing for subtitles, punctuation and a truncated search-result title."""
+    na, nb = normalize_title(a), normalize_title(b)
+    if not na or not nb:
+        return False
+    if na == nb or na in nb or nb in na:
+        return True
+    ta, tb = set(na.split()), set(nb.split())
+    return len(ta & tb) / max(1, len(ta | tb)) >= 0.8
+
+
+def lookup_abstract(title: str, client: httpx.Client | None = None) -> Item | None:
+    """Find a paper by title on OpenAlex, then Semantic Scholar, and return it with its abstract.
+
+    Used when a publisher or mirror page cannot be read (HTTP 403 and the like). None when
+    nothing with a matching title and an abstract is found, or both APIs fail.
+    """
+    clean = re.sub(r"[^\w\s-]", " ", title or "").strip()
+    if len(clean) < 12:
+        return None
+    own = client is None
+    client = client or make_client()
+    try:
+        params: dict[str, Any] = {
+            "filter": f"title.search:{clean}",
+            "per-page": 3,
+            "select": "id,doi,title,display_name,publication_date,primary_location,authorships,abstract_inverted_index,type",
+        }
+        if os.environ.get("OPENALEX_API_KEY"):
+            params["api_key"] = os.environ["OPENALEX_API_KEY"]
+        if os.environ.get("OPENALEX_MAILTO"):
+            params["mailto"] = os.environ["OPENALEX_MAILTO"]
+        try:
+            for it in parse_openalex(_get_json(client, OPENALEX_API, params)):
+                if it.summary and title_matches(title, it.title):
+                    return it
+        except SourceError:
+            pass
+        headers = {"x-api-key": os.environ["S2_API_KEY"]} if os.environ.get("S2_API_KEY") else {}
+        s2 = {"query": clean, "fields": "title,url,year,publicationDate,abstract,externalIds,authors,venue", "limit": 3}
+        try:
+            for it in parse_semantic_scholar(_get_json(client, S2_API, s2, headers)):
+                if it.summary and title_matches(title, it.title):
+                    return it
+        except SourceError:
+            pass
+        return None
+    finally:
+        if own:
+            client.close()
 
 
 # --------------------------------------------------------------------------- RSS

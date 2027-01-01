@@ -30,6 +30,13 @@ deliver:
   #   smtp_user_env: AGENTKIT_SMTP_USER
   #   smtp_password_env: AGENTKIT_SMTP_PASSWORD
 
+# `agentkit research`: web results from preferred hosts are read first (publishers, aviation
+# authorities, primary sources), demoted hosts last (mirrors that block bots or copy others).
+# Host suffix match. Uncomment to replace the built-in lists (see watch/config.py).
+# research:
+#   prefer_domains: [arxiv.org, doi.org, ieeexplore.ieee.org, sciencedirect.com, eurocontrol.int, faa.gov]
+#   demote_domains: [researchgate.net, academia.edu, grokipedia.com]
+
 # Two top-level topics own the sources. Their sub-topics (parent: ...) share those sources; triage
 # assigns each item the most specific id that fits, and the digest lists items under
 # topic -> sub-topic. Add, rename or drop sub-topics freely; the ids are what the model picks from.

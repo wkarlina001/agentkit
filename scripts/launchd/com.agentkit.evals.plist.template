@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentkit.evals</string>
+
+  <!-- Weekly live evals: every suite on the default profile, network cases included, then a
+       system notification with the pass rates and what changed since the previous matrix.
+       launchd runs a missed slot at the next wake if the Mac was asleep. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>cd "__ROOT__" &amp;&amp; echo "=== $(date) ===" &amp;&amp; "__UV__" run --no-sync agentkit evals matrix --notify --quiet</string>
+  </array>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key><integer>__WEEKDAY__</integer>
+    <key>Hour</key><integer>__HOUR__</integer>
+    <key>Minute</key><integer>__MINUTE__</integer>
+  </dict>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>OLLAMA_CONTEXT_LENGTH</key><string>16384</string>
+  </dict>
+
+  <key>StandardOutPath</key><string>__ROOT__/runs/launchd-evals.log</string>
+  <key>StandardErrorPath</key><string>__ROOT__/runs/launchd-evals.log</string>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>

@@ -167,7 +167,12 @@ sources that do not exist are dropped and reported. Briefs land in
 loop: after each round the model states what the sources still leave open,
 writes new queries, and the extra sources join the brief; it stops early when
 it judges the sources sufficient. Excerpts are re-trimmed so the final prompt
-still fits a 16k window.
+still fits a 16k window. Web results are read in host order: publishers,
+aviation authorities and primary sources first, mirrors such as ResearchGate
+last (the lists are under `research:` in `config/sources.yaml`). When a page
+cannot be read, the paper's abstract is looked up by title on OpenAlex or
+Semantic Scholar and used instead of the search snippet; the brief's notes say
+which happened.
 
 Weekly schedule on macOS (Monday 08:30 by default; Ollama must be running, for
 example via `brew services start ollama`):
@@ -292,7 +297,17 @@ uv run agentkit evals run assistant                       # one suite on the def
 uv run agentkit evals run triage --profile local-small    # does qwen3:4b score items like you would?
 uv run agentkit evals matrix --profiles local-agent,local-small   # every suite × every profile
 uv run agentkit evals report                              # print the latest matrix
+uv run agentkit evals matrix --notify                     # also diff against the previous matrix and notify
+scripts/install_launchd.sh evals                          # run that every Sunday 21:00 (WEEKDAY/HOUR/MINUTE to change)
 ```
+
+CI runs the offline unit tests only. The weekly job runs every suite live on
+the default profile, network cases included, then sends a desktop notification
+with the pass rates and what moved since the previous matrix (a pass rate that
+changed by five points or more, an error that appeared or cleared). That is
+how model drift and upstream changes, such as a search host that starts
+failing, show up before they surprise you mid-task. The log is
+`runs/launchd-evals.log`; remove the job with `scripts/install_launchd.sh evals --uninstall`.
 
 Five suites ship: `doc-qa` (retrieval hit, keyword and citation checks),
 `triage` (twelve items with the score range you would give them, scored with
@@ -368,7 +383,7 @@ notes/                    save_note output; notes/papers/ holds paper notes; all
 reports/firstlook/        dataset reports and starter notebooks (gitignored)
 evals/<suite>/            doc-qa/questions.yaml, triage/cases.yaml, agent suites' cases.yaml (+ feedback.yaml from ratings); data/ holds a synthetic CSV
 evals/reports/            per-suite JSON reports (gitignored) and <stamp>-matrix.md tables (tracked)
-scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh, launchd plist template
+scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh [watch|evals], launchd plist templates
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
 src/agentkit/harness/     loop (plan, verify, compaction, result compression), tool registry, run logs, episodes, context (skills, recall, escalation)
 src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, memory, files, python_exec, data, skills, aviation)

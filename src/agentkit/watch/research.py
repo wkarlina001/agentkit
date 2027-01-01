@@ -10,18 +10,19 @@ import os
 import re
 import time
 from collections.abc import Callable
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from ..llm.base import Message, Provider, Usage
 from ..rag.answer import check_citations
-from .config import SourceSpec
+from .config import DEFAULT_DEMOTE_DOMAINS, DEFAULT_PREFER_DOMAINS, SourceSpec
 from .digest import slugify
 from .fetch import fetch_page
 from .items import Item, dedupe, dedupe_key, normalize_title
 from .seen import SeenStore
-from .sources import fetch_arxiv, make_client, since_datetime
+from .sources import fetch_arxiv, lookup_abstract, make_client, since_datetime
 from .triage import extract_json, trim
 
 SYSTEM_PLAN = """You plan web research for one user. Given a question, write 3 to 5 search queries that
@@ -207,13 +208,20 @@ def gather(
     on_progress: Progress | None = None,
     exclude: set[str] | None = None,
     start: int = 1,
+    prefer_domains: list[str] | None = None,
+    demote_domains: list[str] | None = None,
 ) -> tuple[list[ResearchSource], list[str]]:
     """Search, pick up to max_sources new items and read them; numbering starts at `start`.
 
-    `exclude` holds the keys of sources already held (see source_keys), so a paper reached through
-    another URL form in a later round is not read twice.
+    Web results are ordered by host: preferred domains first (publishers, authorities), demoted
+    ones last (mirrors that block bots), search rank within each tier. A page that cannot be read
+    is replaced by the paper's abstract from OpenAlex or Semantic Scholar when the title is found
+    there, else by the search snippet. `exclude` holds the keys of sources already held (see
+    source_keys), so a paper reached through another URL form in a later round is not read twice.
     """
     say = on_progress or (lambda stage, msg: None)
+    prefer = DEFAULT_PREFER_DOMAINS if prefer_domains is None else prefer_domains
+    demote = DEFAULT_DEMOTE_DOMAINS if demote_domains is None else demote_domains
     notes: list[str] = []
     found: list[Item] = []
     for q in queries:
@@ -240,7 +248,7 @@ def gather(
     if exclude:
         unique = [i for i in unique if i.key() not in exclude and f"ntitle:{normalize_title(i.title)}" not in exclude]
     # Interleave web and arXiv so one kind cannot crowd out the other.
-    web = [i for i in unique if i.source == "web"]
+    web = sorted((i for i in unique if i.source == "web"), key=lambda i: domain_rank(i.url, prefer, demote))
     arx = [i for i in unique if i.source == "arxiv"]
     ordered: list[Item] = []
     while (web or arx) and len(ordered) < max_sources:
@@ -257,14 +265,36 @@ def gather(
                 sources.append(ResearchSource(n=n, title=it.title, url=it.url, kind="arxiv", excerpt=trim(it.summary, excerpt_chars), published=it.published))
                 continue
             page = fetch_page(it.url, client=client, cache=cache, max_chars=excerpt_chars)
-            if not page.ok():
-                notes.append(f"could not read {it.url} ({page.error or 'empty page'}); used the search snippet")
-                excerpt = it.summary
-            else:
+            kind, url, title, published, tail = "web", it.url, page.title or it.title, it.published, ""
+            if page.ok():
                 excerpt = page.text
-            sources.append(ResearchSource(n=n, title=page.title or it.title, url=it.url, kind="web", excerpt=trim(excerpt, excerpt_chars), published=it.published, error=page.error))
-            say("read", f"[{n}] {it.url}" + (" (cached)" if page.from_cache else "") + (f" — {page.error}" if page.error else ""))
+            else:
+                why = page.error or "empty page"
+                try:
+                    rec = lookup_abstract(it.title, client)
+                except Exception:  # noqa: BLE001 - the lookup is best effort
+                    rec = None
+                if rec is not None and rec.summary:
+                    kind, url, title, published = "abstract", rec.url or it.url, it.title, rec.published or it.published
+                    excerpt = f"Abstract (from {rec.short_source()}; the page itself could not be read): {rec.summary}"
+                    tail = f" → abstract from {rec.short_source()}"
+                    notes.append(f"could not read {it.url} ({why}); used the abstract from {rec.short_source()}")
+                else:
+                    excerpt = it.summary
+                    notes.append(f"could not read {it.url} ({why}); used the search snippet")
+            sources.append(ResearchSource(n=n, title=title, url=url, kind=kind, excerpt=trim(excerpt, excerpt_chars), published=published, error=page.error))
+            say("read", f"[{n}] {it.url}" + (" (cached)" if page.from_cache else "") + (f" — {page.error}" if page.error else "") + tail)
     return sources, notes
+
+
+def domain_rank(url: str, prefer: list[str], demote: list[str]) -> int:
+    """0 for a preferred host, 2 for a demoted one, 1 otherwise; hosts match on suffix."""
+    host = (urlsplit(url).netloc or "").lower().removeprefix("www.")
+    if any(host == d or host.endswith("." + d) for d in prefer):
+        return 0
+    if any(host == d or host.endswith("." + d) for d in demote):
+        return 2
+    return 1
 
 
 def source_keys(sources: list[ResearchSource]) -> set[str]:
@@ -328,6 +358,8 @@ def deep_research(
     effort: str | None = None,
     on_progress: Progress | None = None,
     rounds: int = 1,
+    prefer_domains: list[str] | None = None,
+    demote_domains: list[str] | None = None,
 ) -> ResearchResult:
     """One round: plan, search, read, write. More rounds: after each round the model names what is
     still missing and writes new queries; the extra sources join the brief (up to half of
@@ -347,6 +379,7 @@ def deep_research(
     sources, notes = gather(
         queries, max_sources=max_sources, use_web=use_web, use_arxiv=use_arxiv,
         cache=cache, excerpt_chars=excerpt_chars, on_progress=say,
+        prefer_domains=prefer_domains, demote_domains=demote_domains,
     )
     say("gather", f"{len(sources)} sources")
 
@@ -365,6 +398,7 @@ def deep_research(
         more, more_notes = gather(
             new_queries, max_sources=max(2, max_sources // 2), use_web=use_web, use_arxiv=use_arxiv, cache=cache,
             excerpt_chars=excerpt_chars, on_progress=say, exclude=source_keys(sources), start=len(sources) + 1,
+            prefer_domains=prefer_domains, demote_domains=demote_domains,
         )
         sources += more
         notes += more_notes

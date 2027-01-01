@@ -896,11 +896,12 @@ def evals_matrix(
     suites: str | None = typer.Option(None, "--suites", "-s", help="Comma-separated suites (default: all under evals/)"),
     profiles: str | None = typer.Option(None, "--profiles", "-p", help="Comma-separated model profiles (default: the default profile)"),
     offline: bool = typer.Option(False, "--offline", help="Skip cases that need the network"),
+    notify: bool = typer.Option(False, "--notify", help="Compare with the previous matrix and send a system notification (for the weekly job)"),
     quiet: bool = typer.Option(False, "--quiet", "-q"),
 ) -> None:
     """Run every suite against every profile and write a Markdown table (pass rate, latency, cost)."""
     root = _bootstrap()
-    from .evals.matrix import discover_suites, render_matrix, run_matrix, save_matrix
+    from .evals.matrix import compare_matrices, discover_suites, load_matrix, matrix_notification, previous_matrix, render_matrix, run_matrix, save_matrix
 
     models = load_models(root)
     suite_names = [s.strip() for s in suites.split(",") if s.strip()] if suites else discover_suites(root)
@@ -921,6 +922,24 @@ def evals_matrix(
     console.print()
     console.print(render_matrix(report), markup=False, highlight=False)
     console.print(f"[dim]{report.seconds:.0f}s · {md.relative_to(root)} · {js.relative_to(root)}[/dim]")
+    if notify:
+        from .watch.deliver import system_notify
+
+        prev_path = previous_matrix(root, before=js)
+        changes: list[str] = []
+        if prev_path is not None:
+            try:
+                changes = compare_matrices(load_matrix(prev_path), report)
+            except (OSError, ValueError, TypeError) as e:
+                console.print(f"[yellow]could not compare with {prev_path.name}: {e}[/yellow]")
+            else:
+                console.print(f"[dim]vs {prev_path.name}: {'; '.join(changes) if changes else 'no changes'}[/dim]")
+        title, body = matrix_notification(report, changes)
+        try:
+            system_notify(title, body)
+            console.print(f"[dim]notified: {title}[/dim]")
+        except Exception as e:  # noqa: BLE001 - a failed notification must not fail the job
+            console.print(f"[yellow]notification failed: {e}[/yellow]")
 
 
 @evals_app.command("report")
@@ -1356,6 +1375,7 @@ def research(
     """Deep research: plan queries, search the web and arXiv, read sources, write a cited brief."""
     root = _bootstrap()
     from .config import load_rag_config
+    from .watch.config import load_watch_config
     from .watch.research import deep_research
     from .watch.seen import SeenStore
 
@@ -1364,6 +1384,7 @@ def research(
         if model:
             prof = replace(prof, model=model)
         provider = make_provider(prof)
+        wcfg = load_watch_config(root)
     except ConfigError as e:
         _fail(str(e))
         return
@@ -1375,6 +1396,7 @@ def research(
             question, provider, root=root, profile_text=load_memory_profile(root),
             max_sources=max_sources, use_web=not no_web, use_arxiv=not no_arxiv,
             cache=store, out=out, save=not no_save, on_progress=_progress_printer(quiet), rounds=rounds,
+            prefer_domains=wcfg.prefer_domains, demote_domains=wcfg.demote_domains,
         )
     except Exception as e:  # noqa: BLE001
         log.write("error", error=f"{type(e).__name__}: {e}")
