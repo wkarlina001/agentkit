@@ -426,8 +426,12 @@ To use Claude later: `ant auth login` (or `ANTHROPIC_API_KEY`), then
   set `enabled: true` on that source. OpenAlex likewise accepts `OPENALEX_API_KEY`.
 - A feed shows `0 items` every week: run `agentkit watch sources --probe` and, if
   it stays empty, check the feed by hand; some publishers leave stale feeds online.
-- Web search returns nothing: `ddgs` is occasionally rate limited; rerun, or use
-  `--no-web` to rely on arXiv alone.
+- Web search returns nothing: the brief's notes (and the `search_web` tool) say
+  why. Backends are tried in order, `auto`, `google`, `yahoo`, `bing`, `yandex`,
+  until one answers. A note with `invalid peer certificate` or `hostname
+  mismatch` means the network blocks or intercepts DuckDuckGo; set
+  `AGENTKIT_SEARCH_BACKENDS=google,yahoo` in `.env` to skip it. Rate limits
+  pass with a rerun, or use `--no-web` to rely on arXiv alone.
 - Open WebUI lists no agentkit models: the connection URL must end in `/v1`
   (`http://host.docker.internal:8765/v1` from Docker), and if `AGENTKIT_API_KEY`
   is set the same value goes in the connection's key field.

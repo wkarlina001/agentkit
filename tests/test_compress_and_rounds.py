@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from agentkit.config import AgentConfig
 from agentkit.harness.compress import clip_head_tail, compress_tool_result
 from agentkit.harness.loop import run_agent
@@ -124,3 +126,75 @@ def test_deep_research_rounds_add_sources_for_gaps(monkeypatch):
     prov1 = Prov(router)
     one = research.deep_research("What is new?", prov1, save=False)
     assert one.rounds == 1 and one.gaps == [] and len(one.sources) == 2 and [c["schema"] for c in prov1.calls] == [None, None]
+
+
+def test_gather_excludes_sources_already_held_by_key(monkeypatch):
+    held = [research.ResearchSource(n=1, title="SCOPE: Readback Monitoring with Lightweight LLMs", url="http://arxiv.org/abs/2605.29543v2", kind="arxiv", excerpt="x")]
+    web = [
+        Item(title="SCOPE: Readback Monitoring with Lightweight LLMs", url="https://arxiv.org/abs/2605.29543v1", source="web"),  # same paper, other URL form
+        Item(title="SCOPE: Readback Monitoring with Lightweight LLMs", url="https://example.org/mirror/scope", source="web"),  # same title elsewhere
+        Item(title="Other", url="https://other", source="web"),
+    ]
+    monkeypatch.setattr(research, "search_web", lambda q, n=5: web)
+    monkeypatch.setattr(research, "fetch_page", lambda url, client=None, cache=None, max_chars=0: fake_page(url))
+    sources, notes = research.gather(["q"], use_arxiv=False, exclude=research.source_keys(held), start=2)
+    assert [s.url for s in sources] == ["https://other"] and sources[0].n == 2 and notes == []
+
+
+# ----------------------------------------------------------- web search backends
+
+CERT_ERR = "RequestError('error sending request for url (https://html.duckduckgo.com/html/?q=a+b&l=us-en) > invalid peer certificate: hostname mismatch')"
+
+
+def test_search_web_falls_back_across_backends(monkeypatch):
+    monkeypatch.delenv(research.WEB_BACKENDS_ENV, raising=False)
+    calls = []
+
+    def fake(query, n, backend):
+        calls.append(backend)
+        if backend in ("auto", "google"):
+            raise RuntimeError(CERT_ERR)
+        return [{"title": "T", "href": "https://x", "body": "b"}, {"title": "no url"}]
+
+    monkeypatch.setattr(research, "_ddgs_text", fake)
+    items = research.search_web("a b")
+    assert [i.url for i in items] == ["https://x"] and items[0].source == "web" and calls == ["auto", "google", "yahoo"]
+
+    def boom(query, n, backend):
+        raise RuntimeError(CERT_ERR)
+
+    monkeypatch.setenv(research.WEB_BACKENDS_ENV, "google, auto")
+    monkeypatch.setattr(research, "_ddgs_text", boom)
+    with pytest.raises(research.WebSearchError) as info:
+        research.search_web("a b")
+    msg = str(info.value)
+    assert msg.startswith("google: RequestError") and "auto: RequestError" in msg
+    assert "?q=…" in msg and "a+b" not in msg  # the query is not echoed back
+    assert "AGENTKIT_SEARCH_BACKENDS=google,yahoo" in msg  # the certificate hint
+
+    monkeypatch.setattr(research, "_ddgs_text", lambda q, n, b: [])
+    assert research.search_web("a b") == []  # every backend answered, none had results: no error
+
+
+def test_gather_notes_web_failure(monkeypatch):
+    def failing(q, n=5):
+        raise research.WebSearchError("google: invalid peer certificate")
+
+    monkeypatch.setattr(research, "search_web", failing)
+    sources, notes = research.gather(["q1"], use_arxiv=False)
+    assert sources == [] and notes == ["web search failed for 'q1': google: invalid peer certificate"]
+
+
+def test_search_web_tool_reports_failure(monkeypatch):
+    import agentkit.tools  # noqa: F401  registers the tools
+    import agentkit.tools.web as web_tools
+    from agentkit.harness.registry import default_registry
+
+    def failing(q, n):
+        raise research.WebSearchError("all down")
+
+    monkeypatch.setattr(web_tools, "_search_web", failing)
+    res = default_registry.call("search_web", {"query": "x"})
+    assert res.content == "Web search failed: all down"
+    monkeypatch.setattr(web_tools, "_search_web", lambda q, n: [])
+    assert default_registry.call("search_web", {"query": "x"}).content == "No results; try other or fewer terms."

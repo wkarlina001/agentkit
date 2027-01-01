@@ -8,6 +8,7 @@ from pydantic import Field
 
 from ..harness.registry import tool
 from ..watch.fetch import fetch_page
+from ..watch.research import WebSearchError
 from ..watch.research import search_web as _search_web
 from ..watch.seen import default_store
 
@@ -28,9 +29,12 @@ def search_web(
     query: Annotated[str, Field(description="Search query; specific terms work better than questions")],
     max_results: Annotated[int, Field(description="How many results to return", ge=1, le=10)] = 5,
 ) -> str:
-    """Search the web (DuckDuckGo) and return titles, URLs and snippets."""
-    items = _search_web(query, max_results)
-    return _format(items) if items else "No results (the search provider may be rate limiting; try again or rephrase)."
+    """Search the web and return titles, URLs and snippets."""
+    try:
+        items = _search_web(query, max_results)
+    except WebSearchError as e:
+        return f"Web search failed: {e}"
+    return _format(items) if items else "No results; try other or fewer terms."
 
 
 @tool(read_only=True)

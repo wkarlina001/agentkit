@@ -6,6 +6,8 @@ and every claim in the brief is checked against the numbered sources it cites.
 
 from __future__ import annotations
 
+import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -17,7 +19,7 @@ from ..rag.answer import check_citations
 from .config import SourceSpec
 from .digest import slugify
 from .fetch import fetch_page
-from .items import Item, dedupe
+from .items import Item, dedupe, dedupe_key, normalize_title
 from .seen import SeenStore
 from .sources import fetch_arxiv, make_client, since_datetime
 from .triage import extract_json, trim
@@ -127,21 +129,59 @@ def plan_queries(question: str, provider: Provider, *, n: int = 4, effort: str |
     return (queries[:n] or [question]), resp.usage
 
 
-def search_web(query: str, max_results: int = 5) -> list[Item]:
-    """DuckDuckGo via ddgs; no key, no account. Returns empty on any provider error."""
-    try:
-        from ddgs import DDGS
+WEB_BACKENDS_ENV = "AGENTKIT_SEARCH_BACKENDS"
+DEFAULT_WEB_BACKENDS = ("auto", "google", "yahoo", "bing", "yandex")
 
-        rows = DDGS().text(query, max_results=max_results) or []
-    except Exception:  # noqa: BLE001 - search providers fail in many ways; the brief notes it
-        return []
-    items = []
-    for r in rows:
-        url = r.get("href") or r.get("url") or ""
-        if not url:
+
+class WebSearchError(RuntimeError):
+    """Every search backend failed; the message names what went wrong."""
+
+
+def web_backends() -> list[str]:
+    """Backends to try in order: AGENTKIT_SEARCH_BACKENDS (comma-separated) or the default list."""
+    names = [b.strip() for b in os.environ.get(WEB_BACKENDS_ENV, "").split(",") if b.strip()]
+    return names or list(DEFAULT_WEB_BACKENDS)
+
+
+def _ddgs_text(query: str, max_results: int, backend: str) -> list[dict]:
+    from ddgs import DDGS
+
+    return DDGS(timeout=15).text(query, max_results=max_results, backend=backend) or []
+
+
+def _short_error(e: Exception) -> str:
+    msg = " ".join(str(e).split())
+    msg = re.sub(r"\?q=[^)\s]*", "?q=…", msg)
+    return msg[:160]
+
+
+def search_web(query: str, max_results: int = 5) -> list[Item]:
+    """Web search through ddgs (no key, no account). Backends are tried in order until one answers.
+
+    Returns an empty list when every backend answered with no results; raises WebSearchError when
+    they failed, so the caller can say why instead of showing an empty result.
+    """
+    errors: list[str] = []
+    for backend in web_backends():
+        try:
+            rows = _ddgs_text(query, max_results, backend)
+        except Exception as e:  # noqa: BLE001 - providers fail in many ways; we try the next one
+            errors.append(f"{backend}: {_short_error(e)}")
             continue
-        items.append(Item(title=(r.get("title") or "").strip(), url=url, source="web", summary=(r.get("body") or "").strip()))
-    return items
+        items = []
+        for r in rows:
+            url = r.get("href") or r.get("url") or ""
+            if not url:
+                continue
+            items.append(Item(title=(r.get("title") or "").strip(), url=url, source="web", summary=(r.get("body") or "").strip()))
+        if items:
+            return items
+    if not errors:
+        return []
+    hint = ""
+    if any("certificate" in e.lower() for e in errors):
+        hint = f" (a TLS check failed: this network blocks or intercepts that search host; set {WEB_BACKENDS_ENV}=google,yahoo to skip it)"
+    raise WebSearchError("; ".join(errors[-3:]) + hint)
 
 
 def search_arxiv(query: str, max_results: int = 5, days: int = 3650) -> list[Item]:
@@ -168,15 +208,24 @@ def gather(
     exclude: set[str] | None = None,
     start: int = 1,
 ) -> tuple[list[ResearchSource], list[str]]:
-    """Search, pick up to max_sources new items (skipping `exclude` URLs) and read them; numbering starts at `start`."""
+    """Search, pick up to max_sources new items and read them; numbering starts at `start`.
+
+    `exclude` holds the keys of sources already held (see source_keys), so a paper reached through
+    another URL form in a later round is not read twice.
+    """
     say = on_progress or (lambda stage, msg: None)
     notes: list[str] = []
     found: list[Item] = []
     for q in queries:
         if use_web:
-            hits = search_web(q, per_query)
-            if not hits:
-                notes.append(f"web search returned nothing for '{q}'")
+            try:
+                hits = search_web(q, per_query)
+            except WebSearchError as e:
+                hits = []
+                notes.append(f"web search failed for '{q}': {e}")
+            else:
+                if not hits:
+                    notes.append(f"web search returned nothing for '{q}'")
             found.extend(hits)
             say("search", f"web '{q}': {len(hits)} results")
         if use_arxiv:
@@ -189,7 +238,7 @@ def gather(
             say("search", f"arxiv '{q}': {len(hits)} results")
     unique, _ = dedupe(found)
     if exclude:
-        unique = [i for i in unique if i.url not in exclude]
+        unique = [i for i in unique if i.key() not in exclude and f"ntitle:{normalize_title(i.title)}" not in exclude]
     # Interleave web and arXiv so one kind cannot crowd out the other.
     web = [i for i in unique if i.source == "web"]
     arx = [i for i in unique if i.source == "arxiv"]
@@ -216,6 +265,17 @@ def gather(
             sources.append(ResearchSource(n=n, title=page.title or it.title, url=it.url, kind="web", excerpt=trim(excerpt, excerpt_chars), published=it.published, error=page.error))
             say("read", f"[{n}] {it.url}" + (" (cached)" if page.from_cache else "") + (f" — {page.error}" if page.error else ""))
     return sources, notes
+
+
+def source_keys(sources: list[ResearchSource]) -> set[str]:
+    """Dedupe keys (DOI, arXiv id, normalised URL) and normalised titles of sources already held."""
+    keys: set[str] = set()
+    for s in sources:
+        keys.add(dedupe_key(Item(title=s.title, url=s.url, source=s.kind)))
+        tk = normalize_title(s.title)
+        if len(tk) >= 20:
+            keys.add(f"ntitle:{tk}")
+    return keys
 
 
 def find_gaps(question: str, sources: list[ResearchSource], queries_run: list[str], provider: Provider, *, effort: str | None = "none") -> tuple[list[str], list[str], Usage]:
@@ -304,7 +364,7 @@ def deep_research(
         say("review", ("gaps: " + "; ".join(gaps) + " · " if gaps else "") + "new queries: " + "; ".join(new_queries))
         more, more_notes = gather(
             new_queries, max_sources=max(2, max_sources // 2), use_web=use_web, use_arxiv=use_arxiv, cache=cache,
-            excerpt_chars=excerpt_chars, on_progress=say, exclude={s.url for s in sources}, start=len(sources) + 1,
+            excerpt_chars=excerpt_chars, on_progress=say, exclude=source_keys(sources), start=len(sources) + 1,
         )
         sources += more
         notes += more_notes
