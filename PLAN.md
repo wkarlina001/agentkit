@@ -9,9 +9,25 @@ policy per agent, MCP client with stdio and Streamable HTTP transports bridged i
 registry, GitHub read-only server, `firstlook` dataset pipeline, `task-runner` and
 `dataset-firstlook` agents). Phase 4 done (paper notes from arXiv, URL or file under a JSON
 schema, notes indexed into the document store, `remember`/`forget` tools on the memory profile,
-`paper-notes` agent; 108 unit tests). Ollama is the default; the user has no Anthropic API key,
-so the Anthropic adapter is untested against the live API. Code is on GitHub (private):
-https://github.com/wkarlina001/agentkit. Phase 5 not started.
+`paper-notes` agent). Phase 5 done (eval suites per agent plus triage, model matrix, MCP server
+over stdio, OpenAI-compatible API; 123 unit tests). Ollama is the default; the user has no
+Anthropic API key, so the Anthropic adapter is untested against the live API. Code is on GitHub,
+public under MIT since 2027-01-01: https://github.com/wkarlina001/agentkit. All planned phases
+are complete; what remains is use, and re-running the matrix when a model or prompt changes.
+
+Latest model matrix (2027-01-01, M2 Pro 16 GB, Ollama; pass rate · mean seconds per case):
+
+| suite | local-agent (qwen3:8b) | local-small (qwen3:4b) |
+|---|---|---|
+| assistant | 100% · 14 s | 100% · 17 s |
+| dataset-firstlook | 67% · 127 s | 33% · 55 s |
+| doc-qa | 100% · 41 s | 71% · 34 s |
+| task-runner | 80% · 43 s | 100% · 48 s |
+| triage | 83% · 2 s | 92% · 1 s |
+
+Reading: the 8B model is the safe default for anything that must cite or reason over data;
+the 4B model is enough for triage and simple tool chores and is faster. Cloud profiles get a
+column the day credentials exist (`agentkit evals matrix --profiles local-agent,claude`).
 
 ## 1. Goal and constraints
 
@@ -372,7 +388,7 @@ Effort is for one person working part-time on it.
 | 2. field-watcher (done) | source adapters, dedup, triage, digest writer, launchd job, deep-research command | First weekly digest lands in `digests/`; a second run reports no repeats. Both verified 2026-12-31. |
 | 3. task-runner and dataset-firstlook (done) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. Both verified 2026-12-31 with qwen3:8b. |
 | 4. paper-notes and memory (done) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. Verified 2026-12-31 with qwen3:8b. |
-| 5. Evals, MCP server, UI (3 days) | model matrix report, MCP server exposing agents, optional Open WebUI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. |
+| 5. Evals, MCP server, UI (done) | model matrix report, MCP server exposing agents, OpenAI-compatible API instead of a UI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. Verified 2027-01-01: matrix over five suites and two local models (28 min); MCP server driven by the suite's own client; API answered a chat completion with a tool call. |
 | Ongoing | Quarterly model refresh; Claude-off drill each release | Drill passes. |
 
 ## 9. The Claude-off drill

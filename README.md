@@ -213,6 +213,20 @@ cost per suite per profile, which is the table to look at before moving a
 job from a local model to a cloud one or back. No judge model is involved, so
 the same checks run identically on every provider.
 
+Latest run (2027-01-01, M2 Pro 16 GB, Ollama; pass rate · mean seconds per case):
+
+| suite | local-agent (qwen3:8b) | local-small (qwen3:4b) |
+|---|---|---|
+| assistant | 100% · 14 s | 100% · 17 s |
+| dataset-firstlook | 67% · 127 s | 33% · 55 s |
+| doc-qa | 100% · 41 s | 71% · 34 s |
+| task-runner | 80% · 43 s | 100% · 48 s |
+| triage | 83% · 2 s | 92% · 1 s |
+
+The 8B model is the default where answers must cite or reason over data; the
+4B model is enough for triage and simple tool chores. The full table with token
+counts is in `evals/reports/`.
+
 ## Use from Claude Code, Cursor or Open WebUI
 
 The suite runs as an MCP server (stdio) and as an OpenAI-compatible API, so
