@@ -242,6 +242,12 @@ As built (Phase 3):
   cluster by theme with the best available model → synthesise one paragraph, strongest
   sources and a "so what" line per cluster → write `digests/YYYY-MM-DD.md` → deliver
   (file now; email or Teams webhook later) → mark seen.
+- Sub-topics (added 2027-01-01 at the user's request): a topic may carry `parent: <top-level
+  id>`; sources stay attached to the two top-level topics and sub-topics inherit them. The
+  triage prompt lists sub-topics under their parent and asks for the most specific id; the
+  digest keeps the model themes as highlights (citing item numbers only) and lists every kept
+  item once under topic → sub-topic, with "General" for items that fit the parent only and
+  "Unsorted" for items the model left without a topic. One level only, by design.
 - On-demand deep research: a question is decomposed into sub-questions, each searched
   and fetched, then synthesised with inline citations and a "confidence and gaps" section.
 - Cost: with Claude, a weekly digest is typically cents to a few dollars. Local: free, slower.

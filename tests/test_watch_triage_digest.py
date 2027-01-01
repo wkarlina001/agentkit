@@ -100,3 +100,50 @@ def test_render_without_themes_lists_items_and_synth_error():
     md = render_digest(date="d", since="s", kept=kept, themes=[], reports=[], stats={"collected": 1, "sources_ok": 1, "new": 1, "untriaged": 1},
                        model="m", min_score=6, synth_error="model down")
     assert "_Themes unavailable: model down_" in md and "## New items" in md and "no usable triage score" in md
+
+
+def test_render_topics_hierarchy_and_parse_accepts_subtopics():
+    from agentkit.watch.triage import render_topics
+
+    topics = [
+        Topic(id="aviation-ai", name="Aviation AI", description="AI in ATM"),
+        Topic(id="atc-comms", name="Controller-pilot communication", description="speech, readback", parent="aviation-ai"),
+        Topic(id="agentic-ai", name="Agents"),
+    ]
+    text = render_topics(topics)
+    assert text.index("- aviation-ai:") < text.index("    - atc-comms:") < text.index("- agentic-ai:")
+    assert "most specific sub-topic id" in text
+    assert "sub-topic" not in render_topics([Topic(id="a", name="A")])
+    out = parse_triage('[{"n": 1, "score": 9, "topic": "atc-comms", "why": "x"}]', 1, {t.id for t in topics})
+    assert out[1]["topic"] == "atc-comms"
+
+
+def test_render_digest_groups_by_topic_and_subtopic():
+    from agentkit.watch.digest import Theme
+
+    topics = [
+        Topic(id="aviation-ai", name="Aviation AI"),
+        Topic(id="atc-comms", name="Controller-pilot communication", parent="aviation-ai"),
+        Topic(id="trajectory-cdr", name="Trajectory and conflict", parent="aviation-ai"),
+        Topic(id="agentic-ai", name="Agents"),
+    ]
+    items = make_items(5)
+    kept = [
+        Triaged(item=items[0], score=9, topic="atc-comms", why="w1"),
+        Triaged(item=items[1], score=8, topic="trajectory-cdr"),
+        Triaged(item=items[2], score=8, topic="aviation-ai"),
+        Triaged(item=items[3], score=7, topic="agentic-ai"),
+        Triaged(item=items[4], score=7, topic=""),
+    ]
+    themes = [Theme(title="T", summary="S [1][4].", so_what="", items=[1, 4])]
+    stats = {"collected": 5, "sources_ok": 1, "new": 5, "untriaged": 0}
+    md = render_digest(date="d", since="s", kept=kept, themes=themes, reports=[], stats=stats, model="m", min_score=7, topics=topics)
+    assert "## By topic" in md and "## Also new" not in md
+    order = ["### Aviation AI (3)", "#### Controller-pilot communication", "#### Trajectory and conflict", "#### General", "### Agents (1)", "### Unsorted (1)"]
+    positions = [md.index(h) for h in order]
+    assert positions == sorted(positions)
+    assert md.count("[Paper 1](https://x.example/1)") == 1  # listed once; the theme only cites its number
+    assert "_Items: [1] Paper 1, [4] Paper 4_" in md and "w1" in md
+    # the old layout is unchanged when no topic list is given
+    legacy = render_digest(date="d", since="s", kept=kept, themes=themes, reports=[], stats=stats, model="m", min_score=7)
+    assert "## Also new" in legacy and "## By topic" not in legacy

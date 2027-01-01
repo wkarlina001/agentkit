@@ -65,6 +65,7 @@ machine unless you select a cloud profile for the answering step.
 ## Field watcher: weekly digest and deep research
 
 ```bash
+uv run agentkit watch topics             # the two topics and their sub-topics
 uv run agentkit watch sources --probe    # fetch every source, show counts and failures
 uv run agentkit watch run                # collect → dedupe → triage → themes → digests/<date>.md
 uv run agentkit watch run --dry-run      # print the digest, mark nothing as seen
@@ -76,17 +77,22 @@ uv run agentkit research "How are LLMs being used for air traffic control commun
 uv run agentkit chat --agent field-watcher -v        # interactive: search_web, search_arxiv, fetch_url...
 ```
 
-`config/sources.yaml` lists the topics (with descriptions the triage model reads)
-and the sources: arXiv queries, OpenAlex, Semantic Scholar (needs `S2_API_KEY`),
-RSS feeds, Hacker News and GitHub searches. Every new item is deduped by DOI,
-arXiv id, URL or title, checked against the SQLite seen-table in `data/`, scored
-0 to 10 by the triage profile (qwen3:8b with thinking off, about 2.5 s per item;
-the reply is constrained to a JSON schema so small models cannot drift into
-prose) against your topics and `memory/profile.md`, and the keepers are grouped
-into themes by the default profile. Item citations inside theme summaries are
-checked; items the model did not place are listed under "Also new". The digest
-ends with a per-source report so a dead feed is visible. A second run on the
-same day reports "no new items".
+`config/sources.yaml` lists two top-level topics, `agentic-ai` and
+`aviation-ai`, each with sub-topics (`parent: aviation-ai` and so on: controller-pilot
+communication, trajectory and conflict resolution, capacity and delays, UAM and
+UTM, safety and human factors, flight-operations data, programmes; agent loops
+and harnesses, protocols and coding agents, agent evals, local models, lab news).
+Sources belong to a top-level topic: arXiv queries, OpenAlex, Semantic Scholar
+(needs `S2_API_KEY`), RSS feeds, Hacker News and GitHub searches. Every new item
+is deduped by DOI, arXiv id, URL or title, checked against the SQLite seen-table
+in `data/`, scored 0 to 10 by the triage profile (qwen3:8b with thinking off,
+about 2.5 s per item; the reply is constrained to a JSON schema so small models
+cannot drift into prose) against your topics and `memory/profile.md`, and given
+the most specific sub-topic id that fits. The keepers are grouped into themes by
+the default profile, with item citations checked, and the digest then lists
+every kept item once under topic → sub-topic. It ends with a per-source report
+so a dead feed is visible. A second run on the same day reports "no new items".
+Add, rename or drop sub-topics in the YAML; the ids are what the model picks from.
 
 `research` is a fixed pipeline, not a free tool loop: the model writes 3 to 5
 search queries, DuckDuckGo (`ddgs`, no key) and arXiv are searched, the top

@@ -118,6 +118,42 @@ def _item_line(n: int, t: Triaged) -> str:
     return line
 
 
+def render_by_topic(kept: list[Triaged], topics: list[Topic]) -> list[str]:
+    """Every kept item once, under its top-level topic and sub-topic, in config order."""
+    by_id = {t.id: t for t in topics}
+    buckets: dict[str, list[int]] = {}
+    unsorted: list[int] = []
+    for n, t in enumerate(kept, start=1):
+        tid = t.topic if t.topic in by_id else (t.item.topic if t.item.topic in by_id else "")
+        (buckets.setdefault(tid, []) if tid else unsorted).append(n)
+    lines: list[str] = []
+    top_ids = {t.id for t in topics if not t.parent}
+    for top in topics:
+        if top.parent and top.parent in top_ids:
+            continue
+        subs = [(s, buckets.get(s.id, [])) for s in topics if s.parent == top.id]
+        subs = [(s, nums) for s, nums in subs if nums]
+        direct = buckets.get(top.id, [])
+        if not direct and not subs:
+            continue
+        total = len(direct) + sum(len(nums) for _, nums in subs)
+        lines += [f"### {top.name} ({total})", ""]
+        for s, nums in subs:
+            lines += [f"#### {s.name}", ""]
+            lines += [_item_line(n, kept[n - 1]) for n in nums]
+            lines.append("")
+        if direct:
+            if subs:
+                lines += ["#### General", ""]
+            lines += [_item_line(n, kept[n - 1]) for n in direct]
+            lines.append("")
+    if unsorted:
+        lines += [f"### Unsorted ({len(unsorted)})", ""]
+        lines += [_item_line(n, kept[n - 1]) for n in unsorted]
+        lines.append("")
+    return lines
+
+
 def render_digest(
     *,
     date: str,
@@ -130,6 +166,7 @@ def render_digest(
     min_score: int,
     synth_error: str | None = None,
     overflow: list[Triaged] | None = None,
+    topics: list[Topic] | None = None,
 ) -> str:
     lines = [f"# Field digest — {date}", ""]
     lines.append(
@@ -139,6 +176,9 @@ def render_digest(
     lines.append("")
     if not kept:
         lines += ["Nothing new passed triage this week.", ""]
+    # With a topic list, every item is listed once under its topic and the themes only cite
+    # numbers; without one (older callers), theme sections carry their items and the rest follow.
+    grouped = bool(topics)
     in_theme: set[int] = set()
     if themes:
         lines += ["## Themes", ""]
@@ -146,18 +186,27 @@ def render_digest(
             lines += [f"### {k}. {th.title}", "", th.summary, ""]
             if th.so_what:
                 lines += [f"**So what:** {th.so_what}", ""]
+            if grouped:
+                refs = ", ".join(f"[{n}] {trim(kept[n - 1].item.title, 60)}" for n in th.items if 1 <= n <= len(kept))
+                if refs:
+                    lines += [f"_Items: {refs}_", ""]
+                continue
             for n in th.items:
                 lines.append(_item_line(n, kept[n - 1]))
                 in_theme.add(n)
             lines.append("")
     elif synth_error and kept:
         lines += [f"_Themes unavailable: {synth_error}_", ""]
-    rest = [n for n in range(1, len(kept) + 1) if n not in in_theme]
-    if rest:
-        lines += ["## Also new" if themes else "## New items", ""]
-        for n in rest:
-            lines.append(_item_line(n, kept[n - 1]))
-        lines.append("")
+    if grouped and kept:
+        lines += ["## By topic", ""]
+        lines += render_by_topic(kept, topics or [])
+    else:
+        rest = [n for n in range(1, len(kept) + 1) if n not in in_theme]
+        if rest:
+            lines += ["## Also new" if themes else "## New items", ""]
+            for n in rest:
+                lines.append(_item_line(n, kept[n - 1]))
+            lines.append("")
     if overflow:
         lines += [f"## Below the cut ({len(overflow)} more above the threshold, not synthesised)", ""]
         for t in overflow:

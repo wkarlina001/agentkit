@@ -135,7 +135,7 @@ def run_watch(
     md = render_digest(
         date=today, since=since.date().isoformat(), kept=kept, themes=themes, reports=reports,
         stats=stats, model=model_label or (provider.model if provider else "none"), min_score=cfg.min_score,
-        synth_error=synth_error, overflow=overflow,
+        synth_error=synth_error, overflow=overflow, topics=cfg.topics,
     )
     path: Path | None = None
     if not dry_run:

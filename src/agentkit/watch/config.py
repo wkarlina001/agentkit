@@ -18,6 +18,7 @@ class Topic:
     id: str
     name: str
     description: str = ""
+    parent: str | None = None  # id of a top-level topic; a sub-topic inherits its parent's sources
 
 
 @dataclass
@@ -52,6 +53,15 @@ class WatchConfig:
     def topic_ids(self) -> list[str]:
         return [t.id for t in self.topics]
 
+    def topic(self, topic_id: str) -> Topic | None:
+        return next((t for t in self.topics if t.id == topic_id), None)
+
+    def top_topics(self) -> list[Topic]:
+        return [t for t in self.topics if not t.parent]
+
+    def subtopics(self, parent_id: str) -> list[Topic]:
+        return [t for t in self.topics if t.parent == parent_id]
+
     def enabled_sources(self) -> list[SourceSpec]:
         return [s for s in self.sources if s.enabled]
 
@@ -67,6 +77,15 @@ def parse_watch_config(raw: dict[str, Any]) -> WatchConfig:
         if not t.id or not t.name:
             raise ConfigError("every topic needs 'id' and 'name'")
     ids = {t.id for t in topics}
+    if len(ids) != len(topics):
+        raise ConfigError("topic ids must be unique")
+    by_id = {t.id: t for t in topics}
+    for t in topics:
+        if t.parent:
+            if t.parent == t.id or t.parent not in by_id:
+                raise ConfigError(f"topic '{t.id}' names unknown parent '{t.parent}'")
+            if by_id[t.parent].parent:
+                raise ConfigError(f"topic '{t.id}': parent '{t.parent}' is itself a sub-topic; only one level of sub-topics is supported")
 
     sources: list[SourceSpec] = []
     for i, s in enumerate(raw.get("sources") or []):

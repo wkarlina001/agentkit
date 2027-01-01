@@ -149,3 +149,29 @@ def test_watch_config_validation():
         parse_watch_config({"topics": [], "sources": [{"kind": "rss"}]})
     with pytest.raises(ConfigError):
         parse_watch_config({"topics": [{"id": "a", "name": "A"}], "sources": [{"kind": "hn", "query": "x", "topic": "zzz"}]})
+
+
+def test_parse_watch_config_subtopics():
+    from agentkit.config import ConfigError
+
+    raw = {"topics": [{"id": "av", "name": "Aviation"}, {"id": "comms", "name": "Comms", "parent": "av"}], "sources": [{"kind": "hn", "query": "x", "topic": "av"}]}
+    cfg = parse_watch_config(raw)
+    assert [t.id for t in cfg.top_topics()] == ["av"] and [t.id for t in cfg.subtopics("av")] == ["comms"]
+    assert cfg.topic("comms").parent == "av" and cfg.topic("nope") is None and cfg.topic_ids() == ["av", "comms"]
+    with pytest.raises(ConfigError):
+        parse_watch_config({"topics": [{"id": "a", "name": "A", "parent": "zzz"}], "sources": []})
+    with pytest.raises(ConfigError):
+        parse_watch_config({"topics": [{"id": "a", "name": "A"}, {"id": "b", "name": "B", "parent": "a"}, {"id": "c", "name": "C", "parent": "b"}], "sources": []})
+    with pytest.raises(ConfigError):
+        parse_watch_config({"topics": [{"id": "a", "name": "A"}, {"id": "a", "name": "A2"}], "sources": []})
+
+
+def test_repo_sources_yaml_has_subtopics_for_both_topics():
+    from pathlib import Path
+
+    from agentkit.watch.config import load_watch_config
+
+    cfg = load_watch_config(Path(__file__).resolve().parents[1])
+    assert [t.id for t in cfg.top_topics()] == ["agentic-ai", "aviation-ai"]
+    assert len(cfg.subtopics("agentic-ai")) >= 4 and len(cfg.subtopics("aviation-ai")) >= 6
+    assert all(s.topic in ("agentic-ai", "aviation-ai") for s in cfg.sources)

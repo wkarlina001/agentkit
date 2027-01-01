@@ -54,7 +54,21 @@ class Triaged:
 
 
 def render_topics(topics: list[Topic]) -> str:
-    return "\n".join(f"- {t.id}: {t.name}. {t.description}".strip() for t in topics)
+    """Top-level topics with their sub-topics indented, plus the rule for choosing an id."""
+    top_ids = {t.id for t in topics if not t.parent}
+    lines: list[str] = []
+    has_sub = False
+    for t in topics:
+        if t.parent and t.parent in top_ids:
+            continue  # rendered under its parent
+        lines.append("- " + f"{t.id}: {t.name}. {t.description}".strip())
+        for s in topics:
+            if s.parent == t.id:
+                has_sub = True
+                lines.append("    - " + f"{s.id}: {s.name}. {s.description}".strip())
+    if has_sub:
+        lines.append('Topic id: use the most specific sub-topic id that fits; the parent id when no sub-topic fits; "none" when off topic.')
+    return "\n".join(lines)
 
 
 def trim(text: str, n: int) -> str:

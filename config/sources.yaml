@@ -13,6 +13,9 @@ triage_effort: none       # none | low | medium | high; "none" switches Qwen3 th
 synth_effort: null        # effort for theme writing; null = the run profile's default
 digest_dir: digests
 
+# Two top-level topics own the sources. Their sub-topics (parent: ...) share those sources; triage
+# assigns each item the most specific id that fits, and the digest lists items under
+# topic -> sub-topic. Add, rename or drop sub-topics freely; the ids are what the model picks from.
 topics:
   - id: agentic-ai
     name: Agentic AI and harness engineering
@@ -21,6 +24,37 @@ topics:
       function calling, the Model Context Protocol (MCP), context and memory management,
       multi-agent systems, evaluation and benchmarks for agents, reliability, safety and cost
       of agents, coding agents, notable open-source frameworks and lab announcements.
+  - id: harness-design
+    parent: agentic-ai
+    name: Agent loops, harnesses and orchestration
+    description: >-
+      Planning and control loops, tool use and function calling, multi-agent and sub-agent
+      designs, context engineering, memory and compaction, prompt and system-prompt patterns.
+  - id: protocols-tooling
+    parent: agentic-ai
+    name: Protocols, frameworks and coding agents
+    description: >-
+      MCP and other tool protocols, agent SDKs and frameworks, open-source releases, coding and
+      IDE agents, computer-use agents.
+  - id: agent-evals
+    parent: agentic-ai
+    name: Evaluation, reliability and safety of agents
+    description: >-
+      Benchmarks and eval methods, failure analysis, guardrails and permissions, observability,
+      cost and latency control, prompt injection and security of agents.
+  - id: local-models
+    parent: agentic-ai
+    name: Local and small models for agents
+    description: >-
+      Open-weight model releases, quantisation, inference servers (Ollama, llama.cpp, vLLM),
+      structured output and tool calling on small models, fine-tuning for agent tasks.
+  - id: lab-news
+    parent: agentic-ai
+    name: Lab and product announcements
+    description: >-
+      Frontier model releases, research-lab blog posts, product launches and industry moves
+      that change what agents can do.
+
   - id: aviation-ai
     name: AI in aviation and air traffic management
     description: >-
@@ -29,6 +63,49 @@ topics:
       workload and speech, flight operations and delays, urban air mobility and drones (UAM, UTM),
       safety and certification of AI in aviation, digital towers, SESAR and NextGen research,
       and data science at air navigation service providers and airlines.
+  - id: atc-comms
+    parent: aviation-ai
+    name: Controller-pilot communication
+    description: >-
+      Speech recognition and understanding of ATC voice, readback and hearback monitoring,
+      callsign detection, phraseology, CPDLC and datalink, LLM assistants for controllers.
+  - id: trajectory-cdr
+    parent: aviation-ai
+    name: Trajectory prediction, conflict detection and resolution
+    description: >-
+      Trajectory and intent prediction, conflict detection and resolution, separation assurance,
+      sequencing and merging, arrival and departure management, reinforcement learning for ATC.
+  - id: capacity-flow
+    parent: aviation-ai
+    name: Capacity, flow and delays
+    description: >-
+      Air traffic flow management, delay prediction and propagation, sector configuration and
+      complexity, controller workload prediction, network and airport performance.
+  - id: uam-utm
+    parent: aviation-ai
+    name: Urban air mobility, drones and UTM
+    description: >-
+      UAM and U-space airspace integration, UTM services, detect-and-avoid, vertiport and
+      low-altitude operations, autonomy for unmanned aircraft.
+  - id: ai-safety-humans
+    parent: aviation-ai
+    name: Safety, certification and human factors of AI
+    description: >-
+      Safety assessment and certification of ML in aviation (EASA, FAA), assurance and
+      explainability, human oversight and human-AI teaming, controller trust and workload,
+      automation levels.
+  - id: flight-ops-data
+    parent: aviation-ai
+    name: Flight operations and aviation data science
+    description: >-
+      Airline and ANSP data science, fuel and emissions, predictive maintenance, weather impact,
+      ADS-B and open aviation data, tools and datasets.
+  - id: atm-programmes
+    parent: aviation-ai
+    name: Programmes, deployments and industry
+    description: >-
+      SESAR and NextGen projects, digital and remote towers, ANSP and airline deployments,
+      procurement, regulation and policy news.
 
 sources:
   # ---- papers --------------------------------------------------------------

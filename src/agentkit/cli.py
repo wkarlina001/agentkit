@@ -381,7 +381,8 @@ def doctor() -> None:
     try:
         wcfg = load_watch_config(root)
         enabled = wcfg.enabled_sources()
-        good(f"sources.yaml: {len(wcfg.topics)} topics, {len(enabled)} of {len(wcfg.sources)} sources enabled")
+        n_top = len(wcfg.top_topics())
+        good(f"sources.yaml: {n_top} topics, {len(wcfg.topics) - n_top} sub-topics, {len(enabled)} of {len(wcfg.sources)} sources enabled")
         if wcfg.triage_profile and wcfg.triage_profile not in models.profiles:
             bad(f"sources.yaml triage_profile '{wcfg.triage_profile}' is not in models.yaml")
     except ConfigError as e:
@@ -953,6 +954,27 @@ def watch_run(
     )
 
 
+@watch_app.command("topics")
+def watch_topics() -> None:
+    """Show the watch topics, their sub-topics and how many sources feed each."""
+    root = _bootstrap()
+    from .watch.config import load_watch_config
+
+    try:
+        cfg = load_watch_config(root)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    for t in cfg.top_topics():
+        n_src = sum(1 for s in cfg.enabled_sources() if s.topic == t.id)
+        console.print(f"[bold]{t.id}[/bold]  {t.name}  [dim]{n_src} sources[/dim]")
+        for s in cfg.subtopics(t.id):
+            console.print(f"  [cyan]{s.id:<18}[/cyan] {s.name}")
+            if s.description:
+                console.print(f"  {'':<18} [dim]{' '.join(s.description.split())[:120]}[/dim]")
+        console.print()
+
+
 @watch_app.command("sources")
 def watch_sources(
     probe: bool = typer.Option(False, "--probe", help="Fetch every enabled source now and count items"),
@@ -975,7 +997,8 @@ def watch_sources(
         _, reps = collect(cfg.enabled_sources(), since, on_progress=lambda r: console.print(
             f"[dim]  {r.spec.label()}: {'failed ' + r.error if r.error else str(r.count) + ' items'} ({r.seconds:.1f}s)[/dim]"))
         reports = {id(r.spec): r for r in reps}
-    table = Table(title=f"Sources ({len(cfg.topics)} topics: {', '.join(cfg.topic_ids())})")
+    n_sub = len(cfg.topics) - len(cfg.top_topics())
+    table = Table(title=f"Sources ({len(cfg.top_topics())} topics, {n_sub} sub-topics: agentkit watch topics)")
     cols = ["kind", "name", "topic", "query / url", "max", "on"] + (["items", "status"] if probe else [])
     for c in cols:
         table.add_column(c)
