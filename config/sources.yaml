@@ -13,6 +13,23 @@ triage_effort: none       # none | low | medium | high; "none" switches Qwen3 th
 synth_effort: null        # effort for theme writing; null = the run profile's default
 digest_dir: digests
 
+# Where a finished digest goes besides digests/<date>.md. Personal values (addresses, webhook
+# URLs, passwords) come from .env through the *_env names, so this file can stay public.
+# Test with: agentkit watch deliver      (re-sends the latest digest)
+deliver:
+  - kind: notify                      # desktop notification (macOS, or notify-send on Linux)
+  # - kind: webhook                   # Slack / Teams (Workflows) / Discord / ntfy-style endpoint
+  #   format: slack                   # slack | teams | discord | text
+  #   url_env: AGENTKIT_WEBHOOK_URL
+  #   full: false                     # true posts the whole digest, not the summary
+  # - kind: email
+  #   to_env: AGENTKIT_DIGEST_TO
+  #   sender_env: AGENTKIT_DIGEST_FROM
+  #   smtp_host_env: AGENTKIT_SMTP_HOST
+  #   smtp_port: 587
+  #   smtp_user_env: AGENTKIT_SMTP_USER
+  #   smtp_password_env: AGENTKIT_SMTP_PASSWORD
+
 # Two top-level topics own the sources. Their sub-topics (parent: ...) share those sources; triage
 # assigns each item the most specific id that fits, and the digest lists items under
 # topic -> sub-topic. Add, rename or drop sub-topics freely; the ids are what the model picks from.

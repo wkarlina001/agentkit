@@ -157,16 +157,25 @@ def triage(
     effort: str | None = "none",
     on_progress: Callable[[int, int], None] | None = None,
     on_reply: Callable[[str, int, int], None] | None = None,
+    feedback: list[Any] | None = None,
+    min_score: int = 7,
 ) -> tuple[list[Triaged], Usage]:
     """Score items in batches. A batch whose reply cannot be parsed is retried once in halves.
 
     `on_reply(raw_text, n_parsed, n_items)` is called per model reply, for run logs.
+    `feedback` (watch.feedback.Feedback entries) adds the user's past verdicts as examples.
     """
     usage = Usage()
     topic_ids = {t.id for t in topics}
     system = SYSTEM_TRIAGE + "\n\nWatch topics:\n" + render_topics(topics)
     if profile_text:
         system += "\n\nAbout the user:\n" + profile_text
+    if feedback:
+        from .feedback import render_feedback
+
+        block = render_feedback(feedback, min_score=min_score)
+        if block:
+            system += "\n\n" + block
     results: list[Triaged] = []
 
     def score_batch(batch: list[Item], allow_split: bool) -> list[Triaged]:

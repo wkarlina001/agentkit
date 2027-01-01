@@ -9,6 +9,7 @@ from typing import Any
 import yaml
 
 from ..config import ConfigError, expand_env
+from .deliver import FORMATS, KINDS as DELIVERY_KINDS, DeliverySpec
 
 KINDS = ("arxiv", "semantic_scholar", "openalex", "rss", "hn", "github")
 
@@ -49,6 +50,7 @@ class WatchConfig:
     digest_dir: str = "digests"
     topics: list[Topic] = field(default_factory=list)
     sources: list[SourceSpec] = field(default_factory=list)
+    deliveries: list[DeliverySpec] = field(default_factory=list)
 
     def topic_ids(self) -> list[str]:
         return [t.id for t in self.topics]
@@ -104,8 +106,17 @@ def parse_watch_config(raw: dict[str, Any]) -> WatchConfig:
             raise ConfigError(f"source '{spec.label()}' names unknown topic '{spec.topic}'")
         sources.append(spec)
 
-    top = {k: v for k, v in raw.items() if k not in ("topics", "sources")}
-    cfg = WatchConfig(**_pick(top, WatchConfig), topics=topics, sources=sources)
+    deliveries: list[DeliverySpec] = []
+    for i, d in enumerate(raw.get("deliver") or []):
+        if not isinstance(d, dict) or d.get("kind") not in DELIVERY_KINDS:
+            raise ConfigError(f"deliver #{i + 1} needs a 'kind' ({', '.join(DELIVERY_KINDS)})")
+        spec = DeliverySpec(**_pick(d, DeliverySpec))
+        if spec.kind == "webhook" and spec.format not in FORMATS:
+            raise ConfigError(f"deliver '{spec.label()}': unknown format '{spec.format}' (known: {', '.join(FORMATS)})")
+        deliveries.append(spec)
+
+    top = {k: v for k, v in raw.items() if k not in ("topics", "sources", "deliver")}
+    cfg = WatchConfig(**_pick(top, WatchConfig), topics=topics, sources=sources, deliveries=deliveries)
     if cfg.triage_effort in ("", "null"):
         cfg.triage_effort = None
     return cfg

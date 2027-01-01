@@ -385,6 +385,19 @@ def doctor() -> None:
         good(f"sources.yaml: {n_top} topics, {len(wcfg.topics) - n_top} sub-topics, {len(enabled)} of {len(wcfg.sources)} sources enabled")
         if wcfg.triage_profile and wcfg.triage_profile not in models.profiles:
             bad(f"sources.yaml triage_profile '{wcfg.triage_profile}' is not in models.yaml")
+        deliveries = [d for d in wcfg.deliveries if d.enabled]
+        if deliveries:
+            unready = [f"{d.label()} needs {', '.join(d.missing())}" for d in deliveries if d.missing()]
+            (warn if unready else good)(f"deliveries: {', '.join(d.label() for d in deliveries)}" + (f" — {'; '.join(unready)}" if unready else ""))
+        else:
+            console.print("[dim]info[/dim] deliveries: none (the digest stays a file; see `deliver:` in sources.yaml)")
+        from .watch.feedback import load_feedback
+
+        n_fb = len(load_feedback(root))
+        if n_fb:
+            good(f"triage feedback: {n_fb} verdicts calibrate the scorer")
+        else:
+            console.print("[dim]info[/dim] triage feedback: none yet (agentkit watch feedback after a digest)")
     except ConfigError as e:
         bad(f"sources.yaml: {e}")
     for mod in ("ddgs", "feedparser", "trafilatura", "httpx"):
@@ -702,6 +715,7 @@ def evals_run(
     retrieval_only: bool = typer.Option(False, "--retrieval-only", help="doc-qa: score retrieval only, no answers"),
     no_rerank: bool = typer.Option(False, "--no-rerank", help="doc-qa: skip the reranker"),
     offline: bool = typer.Option(False, "--offline", help="Skip cases that need the network"),
+    no_feedback: bool = typer.Option(False, "--no-feedback", help="triage: hand-written cases only, no recorded verdicts"),
 ) -> None:
     """Run one eval suite and save a JSON report under evals/reports/."""
     root = _bootstrap()
@@ -744,18 +758,28 @@ def evals_run(
             f"citations={summary['citation_pass_rate']} mean={summary['mean_seconds']}s[/bold]"
         )
     elif name == "triage":
-        from .evals.triage_eval import load_triage_cases, run_triage_eval, save_triage_report, summarize_triage
+        from .evals.triage_eval import feedback_cases, load_triage_cases, run_triage_eval, save_triage_report, summarize_triage
         from .watch.config import load_watch_config
+        from .watch.feedback import load_feedback
 
         assert provider is not None
         batch, cases = load_triage_cases(root / "evals" / name / "cases.yaml")
         wcfg = load_watch_config(root)
-        results, usage, seconds = run_triage_eval(cases, wcfg.topics, load_memory_profile(root), provider, batch_size=batch, effort=wcfg.triage_effort)
+        feedback = [] if no_feedback else load_feedback(root)
+        cases += feedback_cases(feedback, wcfg.min_score)
+        if feedback:
+            console.print(f"[dim]{len(cases) - len(feedback)} hand-written cases + {len(feedback)} recorded verdicts (each scored with itself left out of the examples)[/dim]")
+        results, usage, seconds = run_triage_eval(cases, wcfg.topics, load_memory_profile(root), provider, batch_size=batch,
+                                                  effort=wcfg.triage_effort, feedback=feedback, min_score=wcfg.min_score)
         for r in results:
-            console.print(f"{_mark(r.passed)} {str(r.score):>4} want {r.expect[0]}-{r.expect[1]:<2} {r.title[:70]}" + (f"  [dim]{r.why[:60]}[/dim]" if not r.passed and r.why else ""))
+            tag = "[dim]fb[/dim] " if r.origin == "feedback" else "   "
+            want = f"{r.expect[0]}-{r.expect[1]}" + (f" {r.expect_topic}" if r.expect_topic else "")
+            got = f"{r.score}" + (f" {r.topic}" if r.expect_topic else "")
+            console.print(f"{_mark(r.passed)} {tag}{got:>18} want {want:<22} {r.title[:60]}" + (f"  [dim]{r.why[:60]}[/dim]" if not r.passed and r.why else ""))
         summary = summarize_triage(results, usage, seconds)
         report = save_triage_report(root, label, results, summary)
-        console.print(f"\n[bold]n={summary['n']} pass={summary['pass_rate']} unscored={summary['unscored']} mean_out_of_range={summary['mean_out_of_range']} {seconds}s[/bold]")
+        parts = " ".join(f"{k}={v['passed']}/{v['n']}" for k, v in summary["by_origin"].items()) if len(summary["by_origin"]) > 1 else ""
+        console.print(f"\n[bold]n={summary['n']} pass={summary['pass_rate']} {parts} unscored={summary['unscored']} mean_out_of_range={summary['mean_out_of_range']} {seconds}s[/bold]")
     else:
         from .evals.agents import load_suite, run_agent_suite, save_agent_report, summarize_agent_results
 
@@ -897,11 +921,14 @@ def watch_run(
     no_triage: bool = typer.Option(False, "--no-triage", help="Skip relevance scoring; keep every new item"),
     no_synth: bool = typer.Option(False, "--no-synth", help="Skip theme writing; plain list"),
     out: Path | None = typer.Option(None, "--out", help="Write the digest to this path instead of digests/<date>.md"),
+    no_deliver: bool = typer.Option(False, "--no-deliver", help="Write the file only; skip the deliveries in sources.yaml"),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Only print the summary line"),
 ) -> None:
     """Collect, dedupe, triage and summarise new items into digests/YYYY-MM-DD.md."""
     root = _bootstrap()
     from .watch.config import load_watch_config
+    from .watch.deliver import deliver
+    from .watch.feedback import load_feedback
     from .watch.pipeline import run_watch
     from .watch.seen import SeenStore
 
@@ -929,7 +956,7 @@ def watch_run(
             provider=provider, triage_provider=triage_provider,
             profile_text=load_memory_profile(root), days=days, limit=limit, dry_run=dry_run,
             no_triage=no_triage, no_synth=no_synth, out=out, model_label=prof.model,
-            on_progress=_progress_printer(quiet), log=log.write,
+            on_progress=_progress_printer(quiet), log=log.write, feedback=load_feedback(root),
         )
     except Exception as e:  # noqa: BLE001 - surface the failure, keep the log
         log.write("error", error=f"{type(e).__name__}: {e}")
@@ -951,6 +978,168 @@ def watch_run(
     console.print(
         f"[bold]{res.new} new → {res.kept} kept → {len(res.themes)} themes[/bold]{where} · "
         f"{res.seconds:.0f}s · in={res.usage.input_tokens} out={res.usage.output_tokens} · log={log.path.relative_to(root)}"
+    )
+    if res.path and res.kept and not no_deliver and cfg.deliveries:
+        reports = deliver(cfg.deliveries, markdown=res.markdown, path=res.path.relative_to(root))
+        log.write("deliver", reports=[r.__dict__ for r in reports])
+        _print_deliveries(reports)
+    if res.path and res.kept and not quiet:
+        console.print("[dim]rate it: agentkit watch feedback[/dim]")
+
+
+def _print_deliveries(reports) -> None:  # noqa: ANN001
+    for r in reports:
+        mark = "[green]sent[/green]" if r.ok else "[yellow]skipped[/yellow]"
+        console.print(f"{mark} {r.label}: {r.detail}")
+
+
+@watch_app.command("deliver")
+def watch_deliver(
+    date: str | None = typer.Option(None, "--date", "-d", help="Digest date YYYY-MM-DD (default: the latest file)"),
+    only: str | None = typer.Option(None, "--only", help="One delivery kind or name from sources.yaml"),
+) -> None:
+    """Send an existing digest through the deliveries in sources.yaml (a way to test them)."""
+    root = _bootstrap()
+    from .watch.config import load_watch_config
+    from .watch.deliver import deliver
+
+    try:
+        cfg = load_watch_config(root)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    folder = root / cfg.digest_dir
+    path = folder / f"{date}.md" if date else max(folder.glob("????-??-??.md"), default=None)
+    if path is None or not path.exists():
+        _fail(f"no digest found in {folder.relative_to(root)}" + (f" for {date}" if date else ""))
+        return
+    if not cfg.deliveries:
+        _fail("no deliveries configured: add a `deliver:` list to config/sources.yaml")
+        return
+    reports = deliver(cfg.deliveries, markdown=path.read_text(), path=path.relative_to(root), only=only)
+    if not reports:
+        _fail(f"no delivery matches '{only}'")
+        return
+    _print_deliveries(reports)
+
+
+@watch_app.command("feedback")
+def watch_feedback(
+    date: str | None = typer.Option(None, "--date", "-d", help="Digest date YYYY-MM-DD (default: the latest run)"),
+    good: list[int] = typer.Option([], "--good", "-g", help="Item numbers worth keeping (repeatable)"),
+    bad: list[int] = typer.Option([], "--bad", "-b", help="Item numbers that should not have been kept (repeatable)"),
+    topic: list[str] = typer.Option([], "--topic", "-t", help="Topic corrections as N=topic-id (repeatable)"),
+    note: str = typer.Option("", "--note", help="Note attached to every item marked in this call"),
+    missed: bool = typer.Option(False, "--missed", help="Review what the model left out instead of what it kept"),
+    show: bool = typer.Option(False, "--show", help="List the verdicts recorded so far"),
+) -> None:
+    """Tell the watcher which digest items were worth it. Verdicts calibrate the next triage and become eval cases."""
+    root = _bootstrap()
+    from rich.prompt import Prompt
+
+    from .config import load_rag_config
+    from .watch.config import load_watch_config
+    from .watch.feedback import Feedback, add_feedback, feedback_path, load_feedback
+    from .watch.seen import SeenStore
+
+    if show:
+        entries = load_feedback(root)
+        if not entries:
+            console.print("no verdicts yet")
+            return
+        table = Table(title=f"Triage feedback ({len(entries)} verdicts in {feedback_path(root).relative_to(root)})")
+        for c in ("date", "verdict", "model", "topic", "title", "note"):
+            table.add_column(c)
+        for e in sorted(entries, key=lambda e: e.date, reverse=True):
+            table.add_row(e.date, "[green]good[/green]" if e.verdict == "good" else "[red]bad[/red]",
+                          "" if e.model_score is None else str(e.model_score), e.topic or e.model_topic, e.title[:60], e.note[:40])
+        console.print(table)
+        return
+
+    try:
+        cfg = load_watch_config(root)
+    except ConfigError as e:
+        _fail(str(e))
+        return
+    db = root / load_rag_config(root).data_dir / "agentkit.sqlite"
+    if not db.exists():
+        _fail("the watcher has not run yet")
+        return
+    store = SeenStore(db)
+    digest = f"{date}.md" if date else store.latest_digest()
+    rows = store.digest_items(digest) if digest else []
+    store.close()
+    if not rows:
+        _fail(f"no items recorded for digest {digest or '(none)'}; run `agentkit watch run` first")
+        return
+    listed = [r for r in rows if r["rank"] > 0]
+    if missed:
+        shown = [r for r in rows if r["rank"] == 0]
+        numbered = list(enumerate(shown, start=1))
+        console.print(f"[dim]{digest}: {len(shown)} items the model left out (overflow, below threshold or unscored), best first[/dim]")
+    elif listed:
+        numbered = [(r["rank"], r) for r in listed]
+    else:  # a digest written before positions were recorded: number by score
+        numbered = list(enumerate([r for r in rows if r["score"] is not None and r["score"] >= cfg.min_score], start=1))
+        console.print(f"[dim]{digest} predates item positions; numbers below follow score order, not the file[/dim]")
+    by_n = {n: r for n, r in numbered}
+    topic_ids = set(cfg.topic_ids()) | {"none"}
+
+    corrections: dict[int, str] = {}
+    for spec in topic:
+        n_str, _, tid = spec.partition("=")
+        if not n_str.isdigit() or tid not in topic_ids:
+            _fail(f"--topic wants N=topic-id with a known id (agentkit watch topics); got '{spec}'")
+            return
+        corrections[int(n_str)] = tid
+    marks: dict[int, str] = {n: "good" for n in good} | {n: "bad" for n in bad} | {n: "good" for n in corrections if n not in bad}
+    unknown = [n for n in marks if n not in by_n]
+    if unknown:
+        _fail(f"no item numbered {', '.join(map(str, unknown))} in {digest}")
+        return
+    notes: dict[int, str] = {n: note for n in marks} if note else {}
+
+    if not marks:  # interactive
+        console.print(f"[dim]{digest}: g good · b bad · s skip · q quit · <topic-id> = good with that topic · add a note after a space[/dim]")
+        for n, r in numbered:
+            score = "" if r["score"] is None else f"score {r['score']}"
+            console.print(f"\n[bold][{n}][/bold] {r['title']}\n    [dim]{r['source']} · {score} · {r['topic'] or 'no topic'}" + (f" · {r['why'][:100]}" if r["why"] else "") + "[/dim]")
+            raw = Prompt.ask("  verdict", default="s").strip()
+            if not raw or raw in ("s", "skip"):
+                continue
+            if raw in ("q", "quit"):
+                break
+            head, _, rest = raw.partition(" ")
+            if head in ("g", "good"):
+                marks[n] = "good"
+            elif head in ("b", "bad"):
+                marks[n] = "bad"
+            elif head in topic_ids:
+                marks[n] = "good"
+                corrections[n] = head
+            else:
+                console.print(f"  [yellow]unknown answer '{raw}', skipped[/yellow]")
+                continue
+            if rest.strip():
+                notes[n] = rest.strip()
+    if not marks:
+        console.print("nothing recorded")
+        return
+
+    today = time.strftime("%Y-%m-%d")
+    new = [
+        Feedback(
+            title=by_n[n]["title"], url=by_n[n]["url"], verdict=v, date=today, digest=digest, source=by_n[n]["source"],
+            summary=by_n[n]["summary"], model_score=by_n[n]["score"], model_topic=by_n[n]["topic"],
+            topic=corrections.get(n, ""), note=notes.get(n, ""),
+        )
+        for n, v in marks.items()
+    ]
+    merged = add_feedback(root, new)
+    n_good = sum(1 for e in new if e.verdict == "good")
+    console.print(
+        f"recorded {len(new)} verdicts ({n_good} good, {len(new) - n_good} bad) → {feedback_path(root).relative_to(root)} "
+        f"({len(merged)} total). The next `watch run` quotes recent ones to the triage model; `evals run triage` scores against all of them."
     )
 
 

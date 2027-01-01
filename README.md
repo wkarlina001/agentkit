@@ -1,5 +1,7 @@
 # agentkit
 
+[![tests](https://github.com/wkarlina001/agentkit/actions/workflows/tests.yml/badge.svg)](https://github.com/wkarlina001/agentkit/actions/workflows/tests.yml)
+
 A provider-agnostic, local-first agent suite. Everything runs on your machine
 through Ollama by default. Claude (or any OpenAI-compatible gateway) is a
 config switch, never a dependency. See `PLAN.md` for the design and roadmap.
@@ -70,6 +72,10 @@ uv run agentkit watch sources --probe    # fetch every source, show counts and f
 uv run agentkit watch run                # collect → dedupe → triage → themes → digests/<date>.md
 uv run agentkit watch run --dry-run      # print the digest, mark nothing as seen
 uv run agentkit watch run --days 14 --limit 40 --no-synth   # quick, plain list
+uv run agentkit watch feedback           # rate the latest digest's items: g/b/skip, or a topic id
+uv run agentkit watch feedback --bad 15 --good 3 --topic 6=atc-comms --note "..."
+uv run agentkit watch feedback --missed  # review what the model left out
+uv run agentkit watch deliver            # re-send the latest digest (tests the delivery setup)
 uv run agentkit watch seen               # what earlier digests already covered
 uv run agentkit watch reset              # forget everything (next run repeats the window)
 
@@ -93,6 +99,20 @@ the default profile, with item citations checked, and the digest then lists
 every kept item once under topic → sub-topic. It ends with a per-source report
 so a dead feed is visible. A second run on the same day reports "no new items".
 Add, rename or drop sub-topics in the YAML; the ids are what the model picks from.
+
+**Teaching it your taste.** `watch feedback` walks the latest digest and records
+good/bad verdicts (and topic corrections) in `memory/triage-feedback.yaml`. The
+next run quotes the most recent verdicts to the triage model as calibration
+examples, and `evals run triage` scores the model against all of them, each
+with itself left out of the examples, so you can see whether a model agrees
+with you before trusting it with the digest.
+
+**Delivery.** A written digest is also pushed through the `deliver:` list in
+`sources.yaml`: a desktop notification by default, and optionally a Slack,
+Teams (Workflows) or Discord webhook with a summary, or an email with the full
+digest over SMTP. Addresses and URLs come from `.env` variables named in the
+YAML, so the config stays public. `watch deliver` re-sends the latest digest
+to check the setup; `watch run --no-deliver` writes the file only.
 
 `research` is a fixed pipeline, not a free tool loop: the model writes 3 to 5
 search queries, DuckDuckGo (`ddgs`, no key) and arXiv are searched, the top
@@ -353,3 +373,7 @@ To use Claude later: `ant auth login` (or `ANTHROPIC_API_KEY`), then
 ```bash
 uv run pytest -p no:warnings
 ```
+
+The unit tests need no model and no network; GitHub Actions runs them on every
+push (`.github/workflows/tests.yml`). Model behaviour is covered by the eval
+suites instead, which you run locally against Ollama.

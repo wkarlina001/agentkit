@@ -28,6 +28,15 @@ CREATE TABLE IF NOT EXISTS page_cache (
 );
 """
 
+# Columns added after the first release; older databases get them on open.
+_EXTRA_COLUMNS = {
+    "rank": "INTEGER NOT NULL DEFAULT 0",  # position in the digest's kept list, 0 when not listed
+    "status": "TEXT NOT NULL DEFAULT ''",  # kept | overflow | dropped | untriaged
+    "why": "TEXT NOT NULL DEFAULT ''",
+    "summary": "TEXT NOT NULL DEFAULT ''",
+    "published": "TEXT NOT NULL DEFAULT ''",
+}
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
@@ -40,6 +49,11 @@ class SeenStore:
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(seen)")}
+        with self.conn:
+            for col, decl in _EXTRA_COLUMNS.items():
+                if col not in have:
+                    self.conn.execute(f"ALTER TABLE seen ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -63,21 +77,46 @@ class SeenStore:
         new = [it for it, k in zip(items, keys) if k not in seen]
         return new, len(items) - len(new)
 
-    def mark(self, items: list[Item], digest: str, scores: dict[str, int | None] | None = None) -> int:
+    def mark(
+        self,
+        items: list[Item],
+        digest: str,
+        scores: dict[str, int | None] | None = None,
+        details: dict[str, dict[str, Any]] | None = None,
+    ) -> int:
+        """Record items as shown. `details[key]` may carry score, topic, why, rank and status."""
         now = _now()
-        rows = [
-            (it.key(), it.title, it.url, it.source, it.topic, (scores or {}).get(it.key()), now, digest)
-            for it in items
-        ]
+        rows = []
+        for it in items:
+            d = (details or {}).get(it.key(), {})
+            score = d.get("score", (scores or {}).get(it.key()))
+            rows.append((
+                it.key(), it.title, it.url, it.source, d.get("topic") or it.topic, score, now, digest,
+                int(d.get("rank") or 0), str(d.get("status") or ""), str(d.get("why") or "")[:300],
+                " ".join((it.summary or "").split())[:500], it.published or "",
+            ))
         with self.conn:
             self.conn.executemany(
-                "INSERT OR IGNORE INTO seen (key, title, url, source, topic, score, first_seen, digest) VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO seen (key, title, url, source, topic, score, first_seen, digest, rank, status, why, summary, published)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 rows,
             )
         return len(rows)
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM seen ORDER BY first_seen DESC, rowid DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
+
+    def latest_digest(self) -> str | None:
+        row = self.conn.execute("SELECT digest FROM seen WHERE digest != '' ORDER BY first_seen DESC, rowid DESC LIMIT 1").fetchone()
+        return row["digest"] if row else None
+
+    def digest_items(self, digest: str) -> list[dict[str, Any]]:
+        """Every item of one digest: listed items first in digest order, then the rest by score."""
+        rows = self.conn.execute(
+            "SELECT * FROM seen WHERE digest = ? ORDER BY CASE WHEN rank > 0 THEN 0 ELSE 1 END, rank, score DESC, title",
+            (digest,),
+        )
         return [dict(r) for r in rows]
 
     def count(self) -> int:

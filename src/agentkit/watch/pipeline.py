@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ..llm.base import Provider, Usage
 from .config import WatchConfig
@@ -53,6 +54,7 @@ def run_watch(
     model_label: str = "",
     on_progress: Progress | None = None,
     log: Callable[..., None] | None = None,
+    feedback: list[Any] | None = None,
 ) -> WatchResult:
     say = on_progress or (lambda stage, msg: None)
     note = log or (lambda kind, **payload: None)
@@ -97,13 +99,14 @@ def run_watch(
     if no_triage or triage_provider is None:
         scored = [Triaged(item=it, score=None, topic=it.topic) for it in new_items]
     else:
-        say("triage", f"{len(new_items)} items in batches of {cfg.batch_size}")
+        say("triage", f"{len(new_items)} items in batches of {cfg.batch_size}" + (f", {len(feedback)} past verdicts as examples" if feedback else ""))
         try:
             scored, t_usage = triage(
                 new_items, cfg.topics, profile_text, triage_provider,
                 batch_size=cfg.batch_size, effort=cfg.triage_effort,
                 on_progress=lambda done, total: say("triage", f"{done}/{total}"),
                 on_reply=lambda text, n_ok, n: note("triage_reply", parsed=n_ok, items=n, text=text[:1500]),
+                feedback=feedback, min_score=cfg.min_score,
             )
             usage.add(t_usage)
         except Exception as e:  # noqa: BLE001 - keep everything rather than lose the week
@@ -142,8 +145,7 @@ def run_watch(
         path = digest_path(root / cfg.digest_dir, today, out)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(md)
-        scores = {t.item.key(): t.score for t in scored}
-        store.mark(new_items, digest=path.name, scores=scores)
+        store.mark(new_items, digest=path.name, details=triage_details(kept, overflow, scored, cfg.min_score))
         say("write", f"{path} · {len(new_items)} items marked seen")
     else:
         say("write", "dry run: nothing written, nothing marked seen")
@@ -153,6 +155,19 @@ def run_watch(
         new=len(new_items), kept=len(kept), themes=themes, reports=reports, usage=usage,
         seconds=time.monotonic() - started, dry_run=dry_run, errors=errors,
     )
+
+
+def triage_details(kept: list[Triaged], overflow: list[Triaged], scored: list[Triaged], min_score: int) -> dict[str, dict[str, Any]]:
+    """Per-item record for the seen-table: digest position and why, so feedback can refer to [n]."""
+    details: dict[str, dict[str, Any]] = {}
+    for rank, t in enumerate(kept, start=1):
+        details[t.item.key()] = {"score": t.score, "topic": t.topic, "why": t.why, "rank": rank, "status": "kept"}
+    for t in overflow:
+        details.setdefault(t.item.key(), {"score": t.score, "topic": t.topic, "why": t.why, "rank": 0, "status": "overflow"})
+    for t in scored:
+        status = "untriaged" if t.score is None else ("dropped" if t.score < min_score else "overflow")
+        details.setdefault(t.item.key(), {"score": t.score, "topic": t.topic, "why": t.why, "rank": 0, "status": status})
+    return details
 
 
 def _report_line(r: SourceReport) -> str:

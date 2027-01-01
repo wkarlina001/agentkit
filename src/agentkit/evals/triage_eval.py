@@ -34,6 +34,8 @@ from ..watch.triage import triage
 class TriageCase:
     item: Item
     expect: tuple[int, int]
+    expect_topic: str | None = None  # a topic id the model must pick, when the user corrected it
+    origin: str = "cases"  # cases | feedback
 
 
 @dataclass
@@ -44,6 +46,21 @@ class TriageCaseResult:
     topic: str
     why: str
     passed: bool
+    expect_topic: str | None = None
+    topic_pass: bool | None = None
+    origin: str = "cases"
+
+
+def feedback_cases(entries: list[Any], min_score: int) -> list[TriageCase]:
+    """One case per recorded verdict: good items must score at least min_score, bad ones below it."""
+    cases: list[TriageCase] = []
+    for e in entries:
+        item = Item(title=e.title, url=e.url or f"https://feedback.test/{len(cases)}", source=e.source or "rss",
+                    summary=e.summary or "", published=e.date or "")
+        expect = (min_score, 10) if e.verdict == "good" else (0, min_score - 1)
+        topic = e.topic if e.topic and e.topic != "none" else None
+        cases.append(TriageCase(item=item, expect=expect, expect_topic=topic, origin="feedback"))
+    return cases
 
 
 def load_triage_cases(path: Path) -> tuple[int, list[TriageCase]]:
@@ -71,15 +88,33 @@ def run_triage_eval(
     *,
     batch_size: int = 10,
     effort: str | None = "none",
+    feedback: list[Any] | None = None,
+    min_score: int = 7,
 ) -> tuple[list[TriageCaseResult], Usage, float]:
+    """Score every case with the digest's triage prompt.
+
+    With `feedback`, the user's verdicts are shown to the model as examples exactly as in a
+    real run, except that the items of the batch being scored are left out, so a verdict is
+    never its own answer key.
+    """
     started = time.monotonic()
-    scored, usage = triage([c.item for c in cases], topics, profile_text, provider, batch_size=batch_size, effort=effort)
+    usage = Usage()
+    scored = []
+    for i in range(0, len(cases), batch_size):
+        batch = [c.item for c in cases[i : i + batch_size]]
+        held = {it.url for it in batch} | {it.title for it in batch}
+        examples = [f for f in (feedback or []) if f.url not in held and f.title not in held]
+        part, u = triage(batch, topics, profile_text, provider, batch_size=batch_size, effort=effort,
+                         feedback=examples, min_score=min_score)
+        scored.extend(part)
+        usage.add(u)
     by_title = {t.item.title: t for t in scored}
     results: list[TriageCaseResult] = []
     for c in cases:
         t = by_title.get(c.item.title)
         score = t.score if t else None
         lo, hi = c.expect
+        topic_pass = None if c.expect_topic is None else bool(t and t.topic == c.expect_topic)
         results.append(
             TriageCaseResult(
                 title=c.item.title,
@@ -87,7 +122,10 @@ def run_triage_eval(
                 score=score,
                 topic=t.topic if t else "",
                 why=t.why if t else "",
-                passed=score is not None and lo <= score <= hi,
+                passed=score is not None and lo <= score <= hi and topic_pass is not False,
+                expect_topic=c.expect_topic,
+                topic_pass=topic_pass,
+                origin=c.origin,
             )
         )
     return results, usage, round(time.monotonic() - started, 1)
@@ -97,9 +135,15 @@ def summarize_triage(results: list[TriageCaseResult], usage: Usage, seconds: flo
     n = len(results)
     scored = [r for r in results if r.score is not None]
     errors = [max(0, r.expect[0] - r.score, r.score - r.expect[1]) for r in scored]
+    by_origin: dict[str, dict[str, int]] = {}
+    for r in results:
+        o = by_origin.setdefault(r.origin, {"n": 0, "passed": 0})
+        o["n"] += 1
+        o["passed"] += int(r.passed)
     return {
         "n": n,
         "pass_rate": round(sum(1 for r in results if r.passed) / n, 3) if n else None,
+        "by_origin": by_origin,
         "unscored": n - len(scored),
         "mean_out_of_range": round(sum(errors) / len(errors), 2) if errors else None,
         "mean_seconds": round(seconds / n, 1) if n else 0.0,

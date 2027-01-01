@@ -402,6 +402,7 @@ Effort is for one person working part-time on it.
 | 3. task-runner and dataset-firstlook (done) | run_python sandbox, file tools, confirmation gate, MCP client to GitHub | A new CSV gets a first-look report and starter notebook; a GitHub issue can be read and summarised. Both verified 2026-12-31 with qwen3:8b. |
 | 4. paper-notes and memory (done) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. Verified 2026-12-31 with qwen3:8b. |
 | 5. Evals, MCP server, UI (done) | model matrix report, MCP server exposing agents, OpenAI-compatible API instead of a UI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. Verified 2027-01-01: matrix over five suites and two local models (28 min); MCP server driven by the suite's own client; API answered a chat completion with a tool call. |
+| 5b. Watcher feedback and delivery, CI (done 2027-01-01) | `watch feedback` verdicts → triage calibration examples and eval cases; `deliver:` (notification, webhook, email); GitHub Actions running the unit tests | A verdict recorded today is quoted to the scorer on the next run and shows up as a case in `evals run triage`; the digest arrives as a notification; the badge is green. |
 | Ongoing | Quarterly model refresh; Claude-off drill each release | Drill passes. |
 
 ## 9. The Claude-off drill
