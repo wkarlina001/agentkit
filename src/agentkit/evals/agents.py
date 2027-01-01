@@ -54,6 +54,7 @@ class AgentCase:
     max_steps: int | None = None
     auto_approve: bool = False
     network: bool = False
+    origin: str = "cases"  # cases | feedback (a chat turn the user rated good)
 
 
 @dataclass
@@ -83,6 +84,15 @@ class AgentCaseResult:
 def load_suite(path: Path, suite_name: str) -> AgentSuite:
     raw = yaml.safe_load(path.read_text()) or {}
     cases = [AgentCase(**c) for c in raw.get("cases") or []]
+    # Turns the user rated good in chat (evals/<agent>/feedback.yaml) replay as cases.
+    fb = path.parent / "feedback.yaml"
+    if fb.exists():
+        for e in yaml.safe_load(fb.read_text()) or []:
+            if isinstance(e, dict) and e.get("rating") == "good" and e.get("input"):
+                cases.append(AgentCase(
+                    name=str(e.get("name") or f"fb-{len(cases)}"), input=str(e["input"]), expect_tools=list(e.get("tools") or []),
+                    auto_approve=True, network=bool(e.get("network")), origin="feedback",
+                ))
     return AgentSuite(
         name=suite_name,
         agent=str(raw.get("agent") or suite_name),
@@ -134,8 +144,13 @@ def run_agent_case(
     log_path = str(log.path.relative_to(root)) if log is not None and root is not None else ""
     if log is not None:
         log.write("case", name=case.name, input=case.input)
+    # Skills apply as in real use; episode recall is off so an earlier pass never leaks the answer.
+    from ..harness.context import Prepared, finish_run, prepare_run
+
+    prepared = prepare_run(root, cfg, case.input, recall=False) if root is not None else Prepared(agent=cfg)
     try:
-        res = run_agent(cfg, provider, registry, case.input, memory_profile=memory_profile, max_wall_seconds=max_wall_seconds, run_log=log)
+        res = run_agent(prepared.agent, provider, registry, case.input, memory_profile=memory_profile, extra_system=prepared.extra_system,
+                        max_wall_seconds=max_wall_seconds, run_log=log)
     except Exception as e:  # noqa: BLE001 - a crashing case is a failed case, not a crashed suite
         if log is not None:
             log.write("error", error=f"{type(e).__name__}: {e}")
@@ -148,6 +163,8 @@ def run_agent_case(
     checks = check_case(case, res.text, tools_called, res.steps)
     if log is not None:
         log.write("checks", passed=all(checks.values()), checks=checks)
+    if root is not None:  # a passed case is a verified worked example for future runs
+        finish_run(root, agent, case.input, res, profile=provider.name, run_path=log_path, ok=all(checks.values()))
     return AgentCaseResult(
         name=case.name,
         passed=all(checks.values()),

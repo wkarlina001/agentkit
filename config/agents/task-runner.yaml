@@ -12,6 +12,8 @@ tools:
   - github_*            # every tool the `github` MCP server in config/mcp.yaml exposes
 max_steps: 12
 use_memory: true
+plan: true            # a short structured plan before the first step (one cheap call)
+verify: true          # check the final answer against the request; one corrective retry
 system: |
   You complete multi-step tasks for a data scientist with the tools available.
   Work in small steps: look before you act (list_dir, read_file, search_files), then act

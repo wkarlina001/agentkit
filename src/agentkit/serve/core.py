@@ -91,14 +91,29 @@ class Services:
         memory = load_memory_profile(self.root) if agent.use_memory else ""
         log = RunLog(self.root, f"{source}-{agent.name}", provider.name)
         confirm = (lambda call: True) if self.approve_all else None
-        try:
+        from ..harness import finish_run, prepare_run, run_with_escalation
+
+        prepared = prepare_run(self.root, agent, text)
+
+        def attempt(p: Provider, cfg: AgentConfig) -> RunResult:
             return run_agent(
-                agent, provider, self.registry, text, history=history, memory_profile=memory,
+                cfg, p, self.registry, text, history=history, memory_profile=memory, extra_system=prepared.extra_system,
                 confirm=confirm, run_log=log, on_event=on_event,
+            )
+
+        def stronger(name: str) -> Provider:
+            return self.provider_for(AgentConfig(name=agent.name, system="", profile=name))
+
+        try:
+            result, used = run_with_escalation(
+                attempt, prepared.agent, provider, escalate_provider=stronger,
+                on_escalate=lambda name, why: log.write("escalate", to=name, reason=why),
             )
         except Exception as e:
             log.write("error", error=f"{type(e).__name__}: {e}")
             raise
+        finish_run(self.root, agent, text, result, profile=used or provider.name, run_path=str(log.path.relative_to(self.root)))
+        return result
 
     # --------------------------------------------------------------- documents
 

@@ -403,6 +403,7 @@ Effort is for one person working part-time on it.
 | 4. paper-notes and memory (done) | note template, notes indexed into RAG, `remember` tool | An arXiv link becomes a note that doc-qa can later find. Verified 2026-12-31 with qwen3:8b. |
 | 5. Evals, MCP server, UI (done) | model matrix report, MCP server exposing agents, OpenAI-compatible API instead of a UI | A table shows pass rate, cost and latency per agent per profile; Claude Code or Open WebUI can call doc-qa through MCP. Verified 2027-01-01: matrix over five suites and two local models (28 min); MCP server driven by the suite's own client; API answered a chat completion with a tool call. |
 | 5b. Watcher feedback and delivery, CI (done 2027-01-01) | `watch feedback` verdicts → triage calibration examples and eval cases; `deliver:` (notification, webhook, email); GitHub Actions running the unit tests | A verdict recorded today is quoted to the scorer on the next run and shows up as a case in `evals run triage`; the digest arrives as a notification; the badge is green. |
+| 6. Smarter agents (done 2027-01-01) | skills loaded on demand; episodic memory with recall; plan and verify steps; conversation compaction; answer ratings that feed evals; escalation to a stronger profile | dataset-firstlook on qwen3:8b: 2 skills offered, 3 episodes recalled, plan written, verification passed, 57 s for the turn (no slower than before); 158 unit tests. |
 | Ongoing | Quarterly model refresh; Claude-off drill each release | Drill passes. |
 
 ## 9. The Claude-off drill

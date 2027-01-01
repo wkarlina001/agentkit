@@ -38,10 +38,48 @@ uv run agentkit chat --model llama3.2:latest         # any pulled model
 uv run agentkit profiles                             # model profiles
 uv run agentkit agents                               # agent files
 uv run agentkit runs                                 # recent run logs
+uv run agentkit rate runs/2027-01-01/task-runner-1.jsonl good   # or: /good, /bad [note] inside chat
 ```
 
 Profile precedence: `--profile`, then `AGENT_PROVIDER`, then the agent file,
 then `default_profile` in `config/models.yaml`.
+
+## How the agents get smarter
+
+Five mechanisms sit around the loop. All of them are optional per agent and
+all of them work with the local models.
+
+- **Skills** (`skills/*.md`): written procedures for recurring tasks. The
+  agent's prompt lists the skills that apply to it (one line each) and the
+  `load_skill` tool returns the full text on demand, so a small model follows
+  a checklist instead of improvising. `agentkit skills` lists them,
+  `agentkit skills <name>` prints one; format in `skills/README.md`.
+- **Episodes** (`data/episodes.sqlite`): every finished chat or API turn and
+  every passed eval case is recorded as request, tool calls and answer. Before
+  a new request, the three most similar episodes of the same agent are shown
+  as worked examples. `agentkit episodes list|search|rate|index|clear`;
+  `episodes index` backfills from `runs/`. Text search by default; set
+  `episodes.embed: true` in `models.yaml` for vector recall (it costs a model
+  swap per turn on a one-model laptop).
+- **Plan and verify** (`plan: true`, `verify: true` in the agent file): one
+  cheap structured call writes a 2 to 6 step plan into the prompt; after the
+  answer, one more checks it against the request and the tools that ran. A
+  failed check sends the problems back for one corrective retry. Both run
+  with thinking off, so they add a few seconds, not a minute. On for
+  task-runner and dataset-firstlook.
+- **Compaction**: when the conversation nears 60% of the model's window, the
+  older part is folded into a model-written summary and the recent part kept
+  verbatim, never splitting a tool call from its result. Long sessions keep
+  working on 16k-context models.
+- **Ratings and escalation**: `/good` or `/bad [note]` in chat, or
+  `agentkit rate <run-log> good|bad`, marks the episode (preferred or
+  excluded in recall) and writes the turn to `evals/<agent>/feedback.yaml`;
+  good turns replay as eval cases. `escalate_to: <profile>` in an agent file
+  re-runs a failed turn (step or time limit, empty answer, failed verification)
+  on a stronger profile and says so.
+
+`agentkit chat -v` shows all of it per turn: skills offered, episodes recalled,
+the plan, the verification verdict, compactions and any escalation.
 
 ## Documents: ingest, search, ask
 
@@ -293,18 +331,22 @@ config/models.yaml        provider profiles, embeddings, reranker, rag settings
 config/sources.yaml       field-watcher topics and sources
 config/tools.yaml         sandbox interpreter, workspace, allowed file roots
 config/mcp.yaml           external MCP tool servers (GitHub by default)
-config/agents/*.yaml      one agent per file: prompt, tools, profile, max_steps, confirm rules
+config/agents/*.yaml      one agent per file: prompt, tools, profile, max_steps, confirm rules, plan/verify, escalate_to
+skills/                   procedures agents load on demand (load_skill); README.md gives the format
 memory/profile.md         injected into every system prompt; `remember` appends to it
+memory/triage-feedback.yaml  your verdicts on digest items (watch feedback)
 digests/                  weekly digests; digests/research/ holds research briefs
 notes/                    save_note output; notes/papers/ holds paper notes; all indexed for search
 reports/firstlook/        dataset reports and starter notebooks (gitignored)
-evals/<suite>/            doc-qa/questions.yaml, triage/cases.yaml, agent suites' cases.yaml; data/ holds a synthetic CSV
+evals/<suite>/            doc-qa/questions.yaml, triage/cases.yaml, agent suites' cases.yaml (+ feedback.yaml from ratings); data/ holds a synthetic CSV
 evals/reports/            per-suite JSON reports (gitignored) and <stamp>-matrix.md tables (tracked)
 scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh, launchd plist template
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
-src/agentkit/harness/     loop, tool registry, run logs
-src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, memory, files, python_exec, data)
+src/agentkit/harness/     loop (plan, verify, compaction), tool registry, run logs, episodes, context (skills, recall, escalation)
+src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, memory, files, python_exec, data, skills)
 src/agentkit/sandbox.py   subprocess runner behind run_python
+src/agentkit/skills.py    skill files: front matter, matching to agents, prompt index
+src/agentkit/feedback.py  ratings on answers → episode rating + evals/<agent>/feedback.yaml
 src/agentkit/notes.py     note naming, frontmatter, listing, indexing
 src/agentkit/mcp/         MCP client (stdio + Streamable HTTP), config, registry bridge
 src/agentkit/tasks/       firstlook and papernotes pipelines
@@ -312,7 +354,7 @@ src/agentkit/rag/         parse, chunk, embed, store, retrieve, rerank, answer, 
 src/agentkit/watch/       sources, items, seen, triage, digest, pipeline, research, fetch
 src/agentkit/evals/       doc_qa, agents, triage_eval runners and the matrix
 src/agentkit/serve/       MCP server (stdio) and OpenAI-compatible API over one Services object
-data/                     LanceDB index, agentkit.sqlite, workspace/ for run_python (gitignored)
+data/                     LanceDB index, agentkit.sqlite, episodes.sqlite, workspace/ for run_python (gitignored)
 runs/                     JSONL logs per run (gitignored)
 ```
 

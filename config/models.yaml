@@ -65,6 +65,12 @@ reranker:
   backend: fastembed              # fastembed (ONNX, uv sync --extra rerank) | none
   model: BAAI/bge-reranker-v2-m3-int8
 
+# Episodic memory (agentkit episodes): finished runs recalled before similar requests.
+episodes:
+  embed: false                    # true: vector recall with the embeddings model above (one model swap per turn on Ollama)
+  k: 3                            # episodes shown per request
+  min_similarity: 0.45            # vector mode only
+
 rag:
   data_dir: data                  # index lives in <data_dir>/lancedb, gitignored
   chunk_chars: 1800

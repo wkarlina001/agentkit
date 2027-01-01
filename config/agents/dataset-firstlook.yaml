@@ -4,6 +4,8 @@ profile: local-agent
 tools: [profile_dataset, run_python, read_file, list_dir]
 max_steps: 8
 use_memory: true
+plan: true            # a short structured plan before the first step (one cheap call)
+verify: true          # check the final answer against the request; one corrective retry
 # run_python asks for confirmation by default. Add `auto_approve: [run_python]` here, or pass
 # `agentkit chat --yes`, once you trust the code the model writes for this kind of task.
 system: |

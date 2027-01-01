@@ -1,25 +1,64 @@
 """The agent loop.
 
 Provider-agnostic: call the model, run the tools it asked for, append the
-results, repeat until it answers or a budget trips. History is append-only,
-which also keeps Anthropic's preserved-thinking check happy.
+results, repeat until it answers or a budget trips. History is append-only
+within a turn (which keeps Anthropic's preserved-thinking check happy); the only
+edit is compaction, which folds the oldest part into a summary when the
+conversation nears the model's window and strips replayed native payloads.
+
+Optional per-agent steps (config/agents/*.yaml):
+  plan: true    one cheap structured call before the first step; the plan goes in the prompt
+  verify: true  one cheap structured check of the final answer; one corrective retry
 """
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..config import AgentConfig
 from ..llm.base import Message, Provider, ToolCall, ToolSpec, Usage
 from ..llm.text_tool_parser import parse_tool_calls, render_tool_instructions
+from .compact import compact_messages, estimate_tokens
 from .registry import ToolRegistry, ToolResult
 from .runlog import RunLog
 
 EventHandler = Callable[[str, dict], None]
 Confirmer = Callable[[ToolCall], bool]
+
+PLAN_SYSTEM = """You plan before acting. Given an assistant's instructions, its tools and a user's request,
+write the shortest plan that completes the request: 2 to 6 steps, each naming the tool to call
+(or "answer" for the final reply) and what to look for. Steps, not explanations."""
+
+PLAN_SCHEMA: dict[str, Any] = {
+    "title": "plan",
+    "type": "object",
+    "properties": {"steps": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6}},
+    "required": ["steps"],
+}
+
+VERIFY_SYSTEM = """You check an assistant's final answer before it is sent. Judge only:
+1. Does it answer what the user asked, completely?
+2. When it states facts, numbers, file contents or results, did a tool supply them? The list of
+   tool calls shows what actually ran. Numbers with no tool behind them are a problem.
+3. Are tool errors acknowledged rather than hidden or papered over?
+4. Did it stop at a plan or a question when it could have acted with its tools?
+Set ok to false only for a problem the assistant can fix by taking another step now; otherwise
+true. problems: one short line each, at most 3."""
+
+VERIFY_SCHEMA: dict[str, Any] = {
+    "title": "verify",
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}, "problems": {"type": "array", "items": {"type": "string"}, "maxItems": 3}},
+    "required": ["ok", "problems"],
+}
+
+VERIFY_EXTRA_STEPS = 3
+CHEAP_EFFORT = "none"  # plan, verify and compaction summaries run without extended thinking
 
 
 @dataclass
@@ -31,12 +70,19 @@ class RunResult:
     stop_reason: str
     cost_usd: float = 0.0
     tool_calls: list[ToolCall] = field(default_factory=list)
+    tool_errors: int = 0
+    plan: list[str] = field(default_factory=list)
+    verified: bool | None = None  # None: not checked; True: passed (first time or after the retry)
+    verify_problems: list[str] = field(default_factory=list)
+    compactions: int = 0
 
 
-def build_system_prompt(agent: AgentConfig, memory_profile: str, text_tools: list[ToolSpec] | None) -> str:
+def build_system_prompt(agent: AgentConfig, memory_profile: str, text_tools: list[ToolSpec] | None, extra: str = "") -> str:
     parts = [agent.system]
     if memory_profile:
         parts.append("## About the user\n" + memory_profile)
+    if extra:
+        parts.append(extra)
     if text_tools:
         parts.append(render_tool_instructions(text_tools))
     return "\n\n".join(parts)
@@ -50,6 +96,7 @@ def run_agent(
     *,
     history: list[Message] | None = None,
     memory_profile: str = "",
+    extra_system: str = "",
     confirm: Confirmer | None = None,
     run_log: RunLog | None = None,
     on_event: EventHandler | None = None,
@@ -60,28 +107,61 @@ def run_agent(
 
     tools = registry.specs(registry.resolve(agent.tools)) if agent.tools else []
     native = provider.capabilities.native_tools
-    system = build_system_prompt(agent, memory_profile, tools if (tools and not native) else None)
-
-    messages: list[Message] = [*(history or []), Message(role="user", content=user_input)]
     total = Usage()
-    all_calls: list[ToolCall] = []
     started = time.monotonic()
-    stop_reason = "max_steps"
-    steps = 0
 
     log("request", user_input=user_input, tools=[t.name for t in tools], native_tools=native)
 
-    for step in range(1, agent.max_steps + 1):
-        steps = step
+    # Plan: one structured call, then the plan rides along in the system prompt.
+    plan: list[str] = []
+    if agent.plan and tools and len(user_input.strip()) >= 30:
+        plan, p_usage = make_plan(agent, provider, tools, user_input)
+        total.add(p_usage)
+        log("plan", steps=plan)
+        emit("plan", {"steps": plan})
+    extra = extra_system
+    if plan:
+        extra = (extra + "\n\n" if extra else "") + "## Your plan for this request\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(plan, 1)) + \
+            "\nFollow it; adapt when a result changes the picture."
+    system = build_system_prompt(agent, memory_profile, tools if (tools and not native) else None, extra)
+
+    messages: list[Message] = [*(history or []), Message(role="user", content=user_input)]
+    all_calls: list[ToolCall] = []
+    tool_errors = 0
+    stop_reason = "max_steps"
+    steps = 0
+    compactions = 0
+    verified: bool | None = None
+    verify_problems: list[str] = []
+    retried = False
+    budget = agent.max_steps + (VERIFY_EXTRA_STEPS if agent.verify else 0)
+    compact_at = agent.compact_at_tokens or int(provider.capabilities.context_window * 0.6)
+    system_tokens = len(system) // 4 + sum(len(json.dumps(t.parameters)) // 4 + len(t.description) // 4 for t in tools)
+
+    while steps < budget:
         if time.monotonic() - started > max_wall_seconds:
             stop_reason = "timeout"
             break
+        if steps >= agent.max_steps and not retried:
+            break  # the extra steps exist only for a verification retry
 
+        # Compaction: fold the oldest part of the conversation when it nears the window.
+        est = estimate_tokens(messages) + system_tokens
+        if est > compact_at:
+            before = len(messages)
+            messages, summary, c_usage = compact_messages(messages, provider, keep_tokens=int(compact_at * 0.4), effort=CHEAP_EFFORT)
+            total.add(c_usage)
+            if summary:
+                compactions += 1
+                log("compact", before_messages=before, after_messages=len(messages), est_tokens=est, summary=summary)
+                emit("compact", {"before": before, "after": len(messages), "summary": summary})
+
+        steps += 1
         resp = provider.complete(system=system, messages=messages, tools=tools if (tools and native) else None)
         total.add(resp.usage)
         log(
             "response",
-            step=step,
+            step=steps,
             model=resp.model,
             stop_reason=resp.stop_reason,
             text=resp.text,
@@ -97,14 +177,29 @@ def run_agent(
             # Keep the raw text so the model sees exactly what it wrote last turn.
             assistant = Message(role="assistant", content=resp.text, raw=resp.raw)
         messages.append(assistant)
-        emit("assistant", {"step": step, "text": text, "tool_calls": calls, "stop_reason": resp.stop_reason})
+        emit("assistant", {"step": steps, "text": text, "tool_calls": calls, "stop_reason": resp.stop_reason})
 
         if not calls:
             stop_reason = resp.stop_reason
+            if agent.verify and tools and stop_reason == "end_turn":
+                ok, problems, v_usage = verify_answer(provider, user_input, text, all_calls, tool_errors)
+                total.add(v_usage)
+                log("verify", ok=ok, problems=problems, retry=(not ok and not retried))
+                emit("verify", {"ok": ok, "problems": problems})
+                if not ok and not retried and steps < budget:
+                    retried = True
+                    verify_problems = problems
+                    messages.append(Message(role="user", content=_fix_request(problems)))
+                    continue
+                verified = ok or retried  # after the retry we accept the answer either way
+                if retried and not ok:
+                    verify_problems = problems
+                    verified = False
             break
 
         all_calls.extend(calls)
         results = _execute(calls, registry, agent, confirm, emit, log)
+        tool_errors += sum(1 for r in results if r.is_error)
 
         if native:
             for call, res in zip(calls, results):
@@ -123,7 +218,8 @@ def run_agent(
     if not native and tools:
         final_text, _ = parse_tool_calls(final_text)
     cost = provider.capabilities.estimate_cost(total)
-    log("done", steps=steps, stop_reason=stop_reason, usage=total.as_dict(), cost_usd=round(cost, 6))
+    log("done", steps=steps, stop_reason=stop_reason, usage=total.as_dict(), cost_usd=round(cost, 6),
+        tool_errors=tool_errors, verified=verified, compactions=compactions)
     return RunResult(
         text=final_text,
         messages=messages,
@@ -132,7 +228,69 @@ def run_agent(
         stop_reason=stop_reason,
         cost_usd=cost,
         tool_calls=all_calls,
+        tool_errors=tool_errors,
+        plan=plan,
+        verified=verified,
+        verify_problems=verify_problems,
+        compactions=compactions,
     )
+
+
+# ------------------------------------------------------------------ plan/verify
+
+
+def make_plan(agent: AgentConfig, provider: Provider, tools: list[ToolSpec], user_input: str) -> tuple[list[str], Usage]:
+    tool_lines = "\n".join(f"- {t.name}: {t.description.splitlines()[0][:120] if t.description else ''}" for t in tools)
+    system = PLAN_SYSTEM + "\n\nThe assistant's instructions:\n" + agent.system[:2500]
+    user = f"Tools:\n{tool_lines}\n\nRequest:\n{user_input[:3000]}\n\nJSON plan:"
+    try:
+        resp = provider.complete(system=system, messages=[Message(role="user", content=user)], effort=CHEAP_EFFORT, max_tokens=500, json_schema=PLAN_SCHEMA)
+    except Exception:  # noqa: BLE001 - planning is optional; never block the run
+        return [], Usage()
+    data = _json_object(resp.text)
+    steps = data.get("steps") if isinstance(data, dict) else None
+    if not isinstance(steps, list):
+        return [], resp.usage
+    return [str(s).strip() for s in steps if str(s).strip()][:6], resp.usage
+
+
+def verify_answer(provider: Provider, user_input: str, answer: str, calls: list[ToolCall], tool_errors: int) -> tuple[bool, list[str], Usage]:
+    names = ", ".join(c.name for c in calls) or "none"
+    user = (
+        f"User request:\n{user_input[:3000]}\n\nTool calls made ({len(calls)}): {names}"
+        f"{f'; {tool_errors} returned an error' if tool_errors else ''}\n\nAssistant's answer:\n{answer[:4000]}\n\nJSON verdict:"
+    )
+    try:
+        resp = provider.complete(system=VERIFY_SYSTEM, messages=[Message(role="user", content=user)], effort=CHEAP_EFFORT, max_tokens=300, json_schema=VERIFY_SCHEMA)
+    except Exception:  # noqa: BLE001 - a failing checker must not block the answer
+        return True, [], Usage()
+    data = _json_object(resp.text)
+    if not isinstance(data, dict) or "ok" not in data:
+        return True, [], resp.usage
+    problems = [str(p).strip() for p in (data.get("problems") or []) if str(p).strip()][:3]
+    return bool(data["ok"]) or not problems, problems, resp.usage
+
+
+def _fix_request(problems: list[str]) -> str:
+    lines = "\n".join(f"- {p}" for p in problems)
+    return f"Before finishing, fix these problems with your answer:\n{lines}\nTake the tool steps needed, then give the complete corrected answer."
+
+
+def _json_object(text: str) -> Any:
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    a, b = text.find("{"), text.rfind("}")
+    if a != -1 and b > a:
+        try:
+            return json.loads(text[a : b + 1])
+        except json.JSONDecodeError:
+            return None
+    return None
 
 
 # ---------------------------------------------------------------- tool execution

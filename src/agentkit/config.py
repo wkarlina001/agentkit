@@ -159,6 +159,12 @@ class AgentConfig:
     use_memory: bool = True
     confirm: list[str] = field(default_factory=list)  # always ask before these tools
     auto_approve: list[str] = field(default_factory=list)  # never ask for these, even if the tool asks by default
+    skills: list[str] = field(default_factory=list)  # skill names or globs, on top of skills that name this agent
+    episodes: bool = True  # recall similar past runs into the prompt
+    plan: bool = False  # write a short plan before the first step
+    verify: bool = False  # check the final answer against the request; one corrective retry
+    compact_at_tokens: int | None = None  # compact the conversation above this; default 60% of the model's window
+    escalate_to: str | None = None  # model profile to retry on when a run fails (see harness.context)
 
 
 def agents_dir(root: Path) -> Path:
@@ -189,6 +195,12 @@ def load_agent(root: Path, name: str) -> AgentConfig:
         use_memory=bool(raw.get("use_memory", True)),
         confirm=list(raw.get("confirm") or []),
         auto_approve=list(raw.get("auto_approve") or []),
+        skills=list(raw.get("skills") or []),
+        episodes=bool(raw.get("episodes", True)),
+        plan=bool(raw.get("plan", False)),
+        verify=bool(raw.get("verify", False)),
+        compact_at_tokens=int(raw["compact_at_tokens"]) if raw.get("compact_at_tokens") else None,
+        escalate_to=raw.get("escalate_to") or None,
     )
 
 
@@ -264,6 +276,23 @@ class RagConfig:
     whole_doc_fraction: float = 0.6
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     reranker: RerankerConfig = field(default_factory=RerankerConfig)
+
+
+@dataclass
+class EpisodesConfig:
+    """Episodic memory (harness.episodes). `embed` adds vector recall; off by default because
+    embedding every request on a one-model laptop swaps the chat model out of memory."""
+
+    embed: bool = False
+    k: int = 3
+    min_similarity: float = 0.45
+
+
+def load_episodes_config(root: Path) -> EpisodesConfig:
+    path = root / "config" / "models.yaml"
+    raw = yaml.safe_load(path.read_text()) if path.exists() else {}
+    section = (raw or {}).get("episodes") or {}
+    return EpisodesConfig(**_pick(section, EpisodesConfig)) if isinstance(section, dict) else EpisodesConfig()
 
 
 def _pick(raw: dict[str, Any], cls: type) -> dict[str, Any]:

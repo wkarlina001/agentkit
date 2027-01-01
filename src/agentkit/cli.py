@@ -117,20 +117,38 @@ def chat(
             r = payload["result"]
             colour = "red" if r.is_error else "green"
             console.print(f"[{colour}]← {payload['call'].name}[/{colour}]: {r.content[:300]}")
+        elif kind == "plan":
+            console.print("[dim]plan: " + " · ".join(payload["steps"]) + "[/dim]")
+        elif kind == "verify":
+            state = "[green]ok[/green]" if payload["ok"] else "[yellow]retry[/yellow] " + "; ".join(payload["problems"])
+            console.print(f"[dim]verify:[/dim] {state}")
+        elif kind == "compact":
+            console.print(f"[dim]compacted {payload['before']} → {payload['after']} messages[/dim]")
+
+    from .harness import finish_run, prepare_run, run_with_escalation
+
+    last: dict = {}  # the latest turn, for /good and /bad
 
     def send(text: str) -> None:
         log = RunLog(root, agent_cfg.name, prof.name)
+        prepared = prepare_run(root, agent_cfg, text)
+        if verbose and prepared.summary():
+            console.print(f"[dim]{prepared.summary()}[/dim]")
+
+        def attempt(p, cfg):  # noqa: ANN001
+            return run_agent(
+                cfg, p, default_registry, text, history=history, memory_profile=memory, extra_system=prepared.extra_system,
+                confirm=confirm, run_log=log, on_event=on_event,
+            )
+
+        def on_escalate(name: str, why: str) -> None:
+            log.write("escalate", to=name, reason=why)
+            console.print(f"[yellow]escalating to {name}: {why}[/yellow]")
+
         try:
-            result = run_agent(
-                agent_cfg,
-                provider,
-                default_registry,
-                text,
-                history=history,
-                memory_profile=memory,
-                confirm=confirm,
-                run_log=log,
-                on_event=on_event,
+            result, used = run_with_escalation(
+                attempt, prepared.agent, provider,
+                escalate_provider=lambda name: make_provider(resolve_profile(models, None, name)), on_escalate=on_escalate,
             )
         except Exception as e:  # noqa: BLE001 - surface provider errors to the user
             log.write("error", error=f"{type(e).__name__}: {e}")
@@ -138,19 +156,33 @@ def chat(
             return
         history[:] = result.messages
         console.print(result.text or "[dim](no text)[/dim]")
+        run_path = str(log.path.relative_to(root))
+        ep = finish_run(root, agent_cfg, text, result, profile=used or prof.name, run_path=run_path)
+        last.update(text=text, result=result, run_path=run_path, episode=ep)
         if verbose or once:
             u = result.usage
+            extras = (f" plan={len(result.plan)}" if result.plan else "") + (f" verified={result.verified}" if result.verified is not None else "") + \
+                (f" compactions={result.compactions}" if result.compactions else "") + (f" escalated={used}" if used else "")
             console.print(
-                f"[dim]steps={result.steps} stop={result.stop_reason} "
+                f"[dim]steps={result.steps} stop={result.stop_reason}{extras} "
                 f"in={u.input_tokens} out={u.output_tokens} cache_read={u.cache_read_tokens} "
-                f"cost≈${result.cost_usd:.4f} log={log.path.relative_to(root)}[/dim]"
+                f"cost≈${result.cost_usd:.4f} log={run_path}[/dim]"
             )
+
+    def rate(verdict: str, note: str) -> None:
+        if not last:
+            console.print("[dim]nothing to rate yet[/dim]")
+            return
+        from .feedback import rate_run
+
+        saved = rate_run(root, agent_cfg.name, last["text"], last["result"], verdict, note=note, run_path=last["run_path"], profile=prof.name)
+        console.print(f"[dim]{saved}[/dim]")
 
     if once is not None:
         send(once)
         return
 
-    console.print("[dim]type /quit to exit[/dim]")
+    console.print("[dim]type /quit to exit · /good or /bad [note] rates the last answer[/dim]")
     while True:
         try:
             text = console.input("[bold]you>[/bold] ").strip()
@@ -161,6 +193,9 @@ def chat(
             continue
         if text in ("/quit", "/exit", "/q"):
             break
+        if text.split()[0] in ("/good", "/bad"):
+            rate(text.split()[0][1:], text.partition(" ")[2].strip())
+            continue
         send(text)
 
 
@@ -414,6 +449,22 @@ def doctor() -> None:
         store.close()
     else:
         console.print("[dim]info watcher has not run yet: agentkit watch run[/dim]")
+    from .skills import load_skills
+
+    sk = load_skills(root)
+    if sk:
+        good(f"skills: {len(sk)} ({', '.join(s.name for s in sk)})")
+    else:
+        console.print("[dim]info[/dim] skills: none (add skills/<name>.md; format in skills/README.md)")
+    ep_db = root / rag.data_dir / "episodes.sqlite"
+    if ep_db.exists():
+        from .harness.episodes import EpisodeStore
+
+        ep_store = EpisodeStore(ep_db)
+        good(f"episodes: {ep_store.count()} recorded runs recalled before similar requests")
+        ep_store.close()
+    else:
+        console.print("[dim]info[/dim] episodes: none yet (recorded after finished chat turns; `agentkit episodes index` backfills from runs/)")
 
     # Task tools: sandbox, file roots, MCP servers
     from .config import load_tools_config
@@ -462,6 +513,42 @@ def doctor() -> None:
 
 
 # ------------------------------------------------------------------------ runs
+
+
+@app.command()
+def rate(
+    run: Path = typer.Argument(..., help="Run log (runs/<date>/<agent>-<id>.jsonl), as `agentkit runs` lists it"),
+    verdict: str = typer.Argument(..., help="good | bad"),
+    note: str = typer.Option("", "--note", help="Why; kept with the case"),
+) -> None:
+    """Rate a past run: good turns become eval cases and preferred episodes, bad ones are excluded from recall."""
+    root = _bootstrap()
+    from .feedback import rate_run
+    from .harness.loop import RunResult
+    from .llm.base import ToolCall, Usage
+
+    if verdict not in ("good", "bad"):
+        _fail("verdict must be good or bad")
+        return
+    path = run if run.is_absolute() else root / run
+    if not path.exists():
+        _fail(f"no run log at {run}")
+        return
+    recs = read_run(path)
+    start = next((r for r in recs if r.get("kind") == "start"), {})
+    request = next((r for r in recs if r.get("kind") == "request" and "user_input" in r), None)
+    done = next((r for r in reversed(recs) if r.get("kind") == "done"), {})
+    if request is None:
+        _fail("this log has no agent request in it (pipelines such as watch and research are not rated)")
+        return
+    agent_name = str(start.get("agent", ""))
+    for prefix in ("eval-", "serve-", "api-", "mcp-"):
+        agent_name = agent_name[len(prefix):] if agent_name.startswith(prefix) else agent_name
+    calls = [ToolCall(id=str(r.get("id", "")), name=str(r["name"]), args=r.get("args") or {}) for r in recs if r.get("kind") == "tool_call"]
+    answer = next((r.get("text", "") for r in reversed(recs) if r.get("kind") == "response" and not r.get("tool_calls")), "")
+    result = RunResult(text=answer, messages=[], steps=int(done.get("steps", 0)), usage=Usage(), stop_reason=str(done.get("stop_reason", "end_turn")),
+                       tool_calls=calls, tool_errors=sum(1 for r in recs if r.get("kind") == "tool_result" and r.get("is_error")))
+    console.print(rate_run(root, agent_name, request["user_input"], result, verdict, note=note, run_path=str(path.relative_to(root)), profile=str(start.get("profile", ""))))
 
 
 @app.command()
@@ -1424,6 +1511,148 @@ def paper_notes(
     )
     for w in res.warnings:
         err.print(f"[yellow]{w}[/yellow]")
+
+
+# --------------------------------------------------------------------- skills
+
+
+@app.command()
+def skills(name: str | None = typer.Argument(None, help="Skill to print; omit to list them")) -> None:
+    """Reusable procedures under skills/ that agents load on demand (see skills/README.md)."""
+    root = _bootstrap()
+    from .skills import load_skills
+
+    all_skills = load_skills(root)
+    if name:
+        s = next((s for s in all_skills if s.name == name), None)
+        if s is None:
+            _fail(f"unknown skill '{name}' (known: {', '.join(x.name for x in all_skills) or 'none'})")
+            return
+        console.print(f"[bold]{s.name}[/bold] — {s.description}\n[dim]agents: {', '.join(s.agents)} · {s.path.relative_to(root)}[/dim]\n")
+        console.print(s.body, markup=False, highlight=False)
+        return
+    if not all_skills:
+        console.print("no skills yet: add skills/<name>.md (format in skills/README.md)")
+        return
+    table = Table(title=f"Skills ({len(all_skills)})")
+    for c in ("name", "agents", "description", "lines"):
+        table.add_column(c)
+    for s in all_skills:
+        table.add_row(s.name, ", ".join(s.agents), s.description[:80], str(s.body.count(chr(10)) + 1))
+    console.print(table)
+
+
+# ------------------------------------------------------------------- episodes
+
+episodes_app = typer.Typer(help="Episodic memory: what each agent did on earlier requests, recalled before new ones.", no_args_is_help=True)
+app.add_typer(episodes_app, name="episodes")
+
+
+@episodes_app.command("list")
+def episodes_list(
+    agent: str | None = typer.Option(None, "--agent", "-a"),
+    limit: int = typer.Option(20, "--limit", "-n"),
+) -> None:
+    """Recent episodes, newest first."""
+    root = _bootstrap()
+    from .harness.context import open_episodes
+
+    store = open_episodes(root, embed=False)
+    eps = store.recent(limit, agent)
+    if not eps:
+        console.print("no episodes yet: they are recorded after finished chat turns; `agentkit episodes index` backfills from runs/")
+        store.close()
+        return
+    table = Table(title=f"Episodes ({store.count(agent)} {'for ' + agent if agent else 'total'})")
+    for c in ("id", "when", "agent", "rating", "steps", "tools", "request"):
+        table.add_column(c)
+    for e in eps:
+        rating = {1: "[green]good[/green]", -1: "[red]bad[/red]"}.get(e.rating, "")
+        table.add_row(e.id[:8], e.ts[:16], e.agent, rating, str(e.steps), ",".join(e.tool_names())[:40], e.request[:60])
+    console.print(table)
+    store.close()
+
+
+@episodes_app.command("index")
+def episodes_index(limit: int = typer.Option(2000, "--limit", help="Newest run logs to scan")) -> None:
+    """Backfill episodes from runs/ (finished chat and API turns, passed eval cases)."""
+    root = _bootstrap()
+    from .harness.context import open_episodes
+    from .harness.episodes import episode_from_log
+    from .harness.runlog import list_runs
+
+    store = open_episodes(root)
+    added = present = 0
+    for path in list_runs(root, limit):
+        rel = str(path.relative_to(root))
+        if store.by_run(rel):
+            present += 1
+            continue
+        ep = episode_from_log(path, root)
+        if ep is not None:
+            store.add(ep)
+            added += 1
+    console.print(f"indexed {added} new episodes ({present} already present, {store.count()} total)")
+    store.close()
+
+
+@episodes_app.command("search")
+def episodes_search(
+    query: str = typer.Argument(..., help="A request, as you would type it to the agent"),
+    agent: str = typer.Option("assistant", "--agent", "-a"),
+    k: int = typer.Option(3, "-k"),
+) -> None:
+    """Show what would be recalled for a request."""
+    root = _bootstrap()
+    from .harness.context import open_episodes
+    from .harness.episodes import render_episodes
+
+    store = open_episodes(root)
+    eps = store.recall(agent, query, k=k)
+    console.print(render_episodes(eps) or f"nothing similar recorded for {agent}", markup=False, highlight=False)
+    store.close()
+
+
+@episodes_app.command("rate")
+def episodes_rate(
+    episode_id: str = typer.Argument(..., help="Episode id or its first characters (agentkit episodes list)"),
+    verdict: str = typer.Argument(..., help="good | bad | clear"),
+    note: str = typer.Option("", "--note"),
+) -> None:
+    """Prefer (good) or exclude (bad) an episode in recall."""
+    root = _bootstrap()
+    from .harness.context import open_episodes
+
+    rating = {"good": 1, "bad": -1, "clear": 0}.get(verdict)
+    if rating is None:
+        _fail("verdict must be good, bad or clear")
+        return
+    store = open_episodes(root, embed=False)
+    ep = store.rate(episode_id, rating, note)
+    store.close()
+    if ep is None:
+        _fail(f"no single episode matches '{episode_id}'")
+        return
+    console.print(f"{ep.id[:8]} ({ep.agent}) → {verdict}: {ep.request[:70]}")
+
+
+@episodes_app.command("clear")
+def episodes_clear(
+    agent: str | None = typer.Option(None, "--agent", "-a", help="Only this agent's episodes"),
+    yes: bool = typer.Option(False, "--yes", "-y"),
+) -> None:
+    """Forget recorded episodes."""
+    root = _bootstrap()
+    from .harness.context import open_episodes
+
+    store = open_episodes(root, embed=False)
+    n = store.count(agent)
+    if not yes and not typer.confirm(f"Forget {n} episodes{' of ' + agent if agent else ''}?", default=False):
+        store.close()
+        return
+    store.clear(agent)
+    store.close()
+    console.print(f"forgot {n} episodes")
 
 
 notes_app = typer.Typer(help="Saved notes and paper notes under notes/.", no_args_is_help=True)
