@@ -21,4 +21,4 @@ cases:
     expect_tools: [run_python]
     expect_contains: ["3"]
     auto_approve: true
-    max_steps: 5
+    max_steps: 6          # profile, one or two pandas runs, answer

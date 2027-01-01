@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import Field
@@ -19,13 +21,35 @@ def get_sandbox() -> Sandbox:
     return Sandbox(root, load_tools_config(root).sandbox)
 
 
+_MISSING_FILE_RE = re.compile(r"No such file or directory: ['\"]([^'\"]+)['\"]")
+
+
+def path_hints(stderr: str, workspace: Path, root: Path) -> list[str]:
+    """When code failed on a relative path that exists under the project root (or home), say so.
+
+    The sandbox runs in the workspace folder, so a path the user typed relative to the project
+    ('evals/data/flights.csv') does not resolve there. Small models loop on this; one line fixes it.
+    """
+    hints: list[str] = []
+    for m in _MISSING_FILE_RE.finditer(stderr):
+        rel = Path(m.group(1)).expanduser()
+        if rel.is_absolute():
+            continue
+        for candidate in (root / rel, Path.home() / rel):
+            if candidate.exists():
+                hints.append(f"hint: '{m.group(1)}' is not in the working directory ({workspace}); it exists at {candidate}. Use that absolute path.")
+                break
+    return list(dict.fromkeys(hints))
+
+
 @tool(requires_confirmation=True)
 def run_python(
     code: Annotated[
         str,
         Field(
             description="Python source to run. print() what you want to see; keep output small. "
-            "Files you save land in the workspace folder (the working directory)."
+            "The working directory is the workspace folder, not the project: open other files by absolute path "
+            "(profile_dataset and list_dir print them). Files you save land in the workspace."
         ),
     ],
     timeout_seconds: Annotated[int, Field(description="Kill the run after this many seconds", ge=1, le=900)] = 60,
@@ -33,7 +57,9 @@ def run_python(
     """Run Python code in the sandbox interpreter (pandas and pyarrow available) and return stdout, stderr, the exit code and any files written."""
     sb = get_sandbox()
     res = sb.run(code, timeout=timeout_seconds)
-    return format_result(res, sb.cfg.max_output_chars)
+    out = format_result(res, sb.cfg.max_output_chars)
+    hints = path_hints(res.stderr, sb.workspace, project_root()) if not res.ok else []
+    return out + ("\n" + "\n".join(hints) if hints else "")
 
 
 @tool(requires_confirmation=True)

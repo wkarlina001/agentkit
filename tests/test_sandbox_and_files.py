@@ -130,3 +130,22 @@ def test_write_file_creates_and_appends(sandboxed_root):
         write_file(".git/config", "x")
     with pytest.raises(PermissionError):
         write_file(str(Path(os.sep) / "etc" / "agentkit_test"), "x")
+
+
+def test_run_python_path_hint_points_at_project_file(tmp_path):
+    from agentkit.tools.python_exec import path_hints
+
+    root = tmp_path / "proj"
+    (root / "evals" / "data").mkdir(parents=True)
+    (root / "evals" / "data" / "flights.csv").write_text("a;b\n1;2\n")
+    ws = root / "data" / "workspace"
+    stderr = (
+        "Traceback (most recent call last):\n  File \"cell.py\", line 3, in <module>\n"
+        "FileNotFoundError: [Errno 2] No such file or directory: 'evals/data/flights.csv'\n"
+    )
+    hints = path_hints(stderr, ws, root)
+    assert len(hints) == 1 and str(root / "evals" / "data" / "flights.csv") in hints[0] and str(ws) in hints[0]
+    # an absolute or truly missing path gets no hint; duplicates collapse
+    assert path_hints("No such file or directory: '/nope/x.csv'", ws, root) == []
+    assert path_hints("No such file or directory: 'missing.csv'", ws, root) == []
+    assert len(path_hints(stderr + stderr, ws, root)) == 1

@@ -37,6 +37,7 @@ import yaml
 from ..config import AgentConfig, load_agent
 from ..harness.loop import run_agent
 from ..harness.registry import ToolRegistry
+from ..harness.runlog import RunLog
 from ..llm.base import Provider, Usage
 
 
@@ -76,6 +77,7 @@ class AgentCaseResult:
     answer: str
     error: str = ""
     skipped: bool = False
+    log: str = ""  # run log path, relative to the project root
 
 
 def load_suite(path: Path, suite_name: str) -> AgentSuite:
@@ -118,6 +120,8 @@ def run_agent_case(
     *,
     memory_profile: str = "",
     max_wall_seconds: float = 300.0,
+    root: Path | None = None,
+    suite: str = "",
 ) -> AgentCaseResult:
     started = time.monotonic()
     cfg = agent
@@ -125,16 +129,25 @@ def run_agent_case(
         from dataclasses import replace
 
         cfg = replace(agent, auto_approve=sorted(set(agent.auto_approve) | set(registry.resolve(agent.tools))))
+    # Every case gets a run log like a chat turn does, so a failed case can be read back tool call by tool call.
+    log = RunLog(root, f"eval-{suite or agent.name}", provider.name) if root is not None else None
+    log_path = str(log.path.relative_to(root)) if log is not None and root is not None else ""
+    if log is not None:
+        log.write("case", name=case.name, input=case.input)
     try:
-        res = run_agent(cfg, provider, registry, case.input, memory_profile=memory_profile, max_wall_seconds=max_wall_seconds)
+        res = run_agent(cfg, provider, registry, case.input, memory_profile=memory_profile, max_wall_seconds=max_wall_seconds, run_log=log)
     except Exception as e:  # noqa: BLE001 - a crashing case is a failed case, not a crashed suite
+        if log is not None:
+            log.write("error", error=f"{type(e).__name__}: {e}")
         return AgentCaseResult(
             name=case.name, passed=False, checks={"ran": False}, tools_called=[], steps=0,
             seconds=round(time.monotonic() - started, 1), usage=Usage().as_dict(), cost_usd=0.0, answer="",
-            error=f"{type(e).__name__}: {e}",
+            error=f"{type(e).__name__}: {e}", log=log_path,
         )
     tools_called = [c.name for c in res.tool_calls]
     checks = check_case(case, res.text, tools_called, res.steps)
+    if log is not None:
+        log.write("checks", passed=all(checks.values()), checks=checks)
     return AgentCaseResult(
         name=case.name,
         passed=all(checks.values()),
@@ -145,6 +158,7 @@ def run_agent_case(
         usage=res.usage.as_dict(),
         cost_usd=round(res.cost_usd, 6),
         answer=res.text[:1500],
+        log=log_path,
     )
 
 
@@ -172,7 +186,9 @@ def run_agent_suite(
                 usage=Usage().as_dict(), cost_usd=0.0, answer="", skipped=True,
             )
         else:
-            res = run_agent_case(case, agent, provider, registry, memory_profile=memory_profile, max_wall_seconds=suite.max_wall_seconds)
+            res = run_agent_case(
+                case, agent, provider, registry, memory_profile=memory_profile, max_wall_seconds=suite.max_wall_seconds, root=root, suite=suite.name
+            )
         results.append(res)
         if on_case:
             on_case(res)
