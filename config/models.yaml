@@ -35,6 +35,7 @@ profiles:
     native_tools: true
     max_tokens: 4096
     context_window: 16384
+    # digest: 500a1f067a9f        # optional pin (first 12 hex of `ollama list` digest); doctor warns when the pulled build differs
 
   local-small:                  # triage and extraction; thinking off for speed
     provider: openai_compat
@@ -78,3 +79,8 @@ rag:
   candidates: 24                  # fused candidates before reranking
   top_k: 6                        # passages given to the model
   whole_doc_fraction: 0.6         # pass a whole document when it fits this share of the context
+
+# Operations (agentkit stats / prune; run logs under runs/).
+ops:
+  redact_logs: false              # true: e-mail addresses, API keys and home paths are masked in run logs as they are written
+  retention_days: 90              # default window for `agentkit prune` (run logs, per-run eval JSON, unrated episodes)

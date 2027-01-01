@@ -19,6 +19,8 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.12"
+      - name: Credentials and personal data scan
+        run: bash scripts/check_secrets.sh
       - name: Install
         run: uv sync --locked
       - name: Unit tests (no model, no network)

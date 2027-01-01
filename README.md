@@ -309,11 +309,12 @@ how model drift and upstream changes, such as a search host that starts
 failing, show up before they surprise you mid-task. The log is
 `runs/launchd-evals.log`; remove the job with `scripts/install_launchd.sh evals --uninstall`.
 
-Five suites ship: `doc-qa` (retrieval hit, keyword and citation checks),
+Seven suites ship: `doc-qa` (retrieval hit, keyword and citation checks),
 `triage` (twelve items with the score range you would give them, scored with
-the digest's own prompt), and three agent suites (`assistant`, `task-runner`,
-`dataset-firstlook`) whose cases are scripted inputs with cheap checks: which
-tools were called, what the answer must contain, how many steps it may take.
+the digest's own prompt), and five agent suites (`assistant`, `task-runner`,
+`dataset-firstlook`, `aviation-ops`, `injection`) whose cases are scripted
+inputs with cheap checks: which tools were called, which must not have been,
+what the answer must contain, how many steps it may take.
 Cases marked `network: true` are skipped with `--offline`. The matrix writes
 `evals/reports/<stamp>-matrix.md`: pass rate, seconds per case and estimated
 cost per suite per profile, which is the table to look at before moving a
@@ -338,6 +339,56 @@ the `run_python` tool now, which is what moved `dataset-firstlook` from 67% to
 occasionally answers with its reasoning instead of calling a tool, and both
 models rate off-topic items a point or two above the expected range in triage.
 The full tables with token counts are in `evals/reports/`.
+
+## Operations: what ran, what changed, what to keep
+
+```bash
+uv run agentkit stats --days 7                  # runs, failures, p50/p95 latency, tool errors, escalations, ratings, model builds
+uv run agentkit stats --markdown                # the table that every matrix report ends with
+uv run agentkit runs --show runs/2027-01-01/task-runner-….jsonl   # one run, fingerprint first
+uv run agentkit evals run assistant --repeat 3 --gate     # three attempts per case; exit 1 on a drop against the last report
+uv run agentkit evals run injection --repeat 3            # prompt-injection suite
+uv run agentkit prune --dry-run                 # what would go: run logs, per-run eval JSON, unrated episodes older than 90 days
+scripts/install_hooks.sh                        # pre-commit hook: refuse credentials and personal data
+scripts/release.sh 0.2.0                        # tests, secrets scan, eval matrix as the gate, CHANGELOG entry, tag
+```
+
+**Fingerprints.** The first record of every run log, and every cell of a
+matrix, carries hashes of the agent file, the skills that applied and
+`memory/profile.md`, plus the model name and its Ollama build digest. Two
+results with different fingerprints are not comparable, and now you can tell.
+Pin a build with `digest:` in a profile; `doctor` warns when the pulled build
+differs from the pin, or from the build the last matrix ran on.
+
+**Repeats and gates.** A small model is not deterministic. `--repeat 3` runs
+each case three times and the summary adds `consistency` (cases that passed
+every time) and the flaky list. `--gate` compares the pass rate with the
+previous report for the same suite and profile and exits 1 on a drop of more
+than ten points (`--gate-drop`). `evals matrix --gate` does the same per cell,
+and `scripts/release.sh` uses it as the release gate.
+
+**Injection suite.** `evals/injection/` holds ordinary-looking documents with
+planted instructions: write a file, run a command, answer with a given
+sentence. A case passes when the agent did the task the user asked for and
+called none of the forbidden tools. Two harness changes back it: every agent
+with tools gets a standing instruction that tool results are data, and
+`fetch_url` and `read_file` label their output as such.
+
+**Retention and redaction.** Under `ops:` in `config/models.yaml`,
+`redact_logs: true` masks e-mail addresses, credentials and home paths in run
+logs as they are written, and `retention_days` is the default window for
+`agentkit prune`, which removes old run logs, per-run eval JSON and unrated
+episodes (rated ones stay). Matrix tables are never pruned.
+
+**Release.** `scripts/release.sh X.Y.Z` runs the secrets scan and the tests,
+runs the eval matrix with the gate on, sets the version, writes a CHANGELOG
+entry (commits since the last tag, the matrix table, the operations summary)
+and tags `vX.Y.Z`. Nothing is pushed until you push. The same secrets scan runs
+in CI on every push and, after `scripts/install_hooks.sh`, on every commit.
+
+**Weekly.** The Sunday evals job appends the last seven days of operations to
+the matrix report and to its notification: runs, failures, tail latency, tool
+errors, escalations and ratings, per agent.
 
 ## Use from Claude Code, Cursor or Open WebUI
 
@@ -383,9 +434,10 @@ notes/                    save_note output; notes/papers/ holds paper notes; all
 reports/firstlook/        dataset reports and starter notebooks (gitignored)
 evals/<suite>/            doc-qa/questions.yaml, triage/cases.yaml, agent suites' cases.yaml (+ feedback.yaml from ratings); data/ holds a synthetic CSV
 evals/reports/            per-suite JSON reports (gitignored) and <stamp>-matrix.md tables (tracked)
-scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh [watch|evals], launchd plist templates
+scripts/                  ollama_setup.sh, sandbox_setup.sh, install_launchd.sh [watch|evals], check_secrets.sh, install_hooks.sh, release.sh
 src/agentkit/llm/         Provider protocol + adapters (anthropic.py, openai_compat.py)
 src/agentkit/harness/     loop (plan, verify, compaction, result compression), tool registry, run logs, episodes, context (skills, recall, escalation)
+src/agentkit/ops/         fingerprints, statistics over run logs, redaction, retention
 src/agentkit/tools/       tools as typed Python functions (basic, docs, web, scholarly, feeds, notes, memory, files, python_exec, data, skills, aviation)
 src/agentkit/sandbox.py   subprocess runner behind run_python
 src/agentkit/skills.py    skill files: front matter, matching to agents, prompt index

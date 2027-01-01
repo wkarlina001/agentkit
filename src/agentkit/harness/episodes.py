@@ -146,6 +146,20 @@ class EpisodeStore:
 
     # ------------------------------------------------------------------- read
 
+    def prune(self, days: int, *, keep_rated: bool = True) -> int:
+        """Delete episodes older than `days`; rated ones are kept unless keep_rated is False. Returns the count removed."""
+        from datetime import timedelta
+
+        limit = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+        where = "ts < ?" + (" AND rating = 0" if keep_rated else "")
+        ids = [r[0] for r in self.conn.execute(f"SELECT id FROM episodes WHERE {where}", (limit,)).fetchall()]
+        for i in ids:
+            self.conn.execute("DELETE FROM episodes WHERE id = ?", (i,))
+            if self.fts:
+                self.conn.execute("DELETE FROM episodes_fts WHERE id = ?", (i,))
+        self.conn.commit()
+        return len(ids)
+
     def count(self, agent: str | None = None) -> int:
         if agent:
             return int(self.conn.execute("SELECT COUNT(*) FROM episodes WHERE agent = ?", (agent,)).fetchone()[0])

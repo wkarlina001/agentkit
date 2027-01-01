@@ -13,6 +13,7 @@ Cases live in evals/<suite>/cases.yaml:
         expect_any: ["ping ok", "ok"] # at least one
         expect_not_contains: ["error"]
         expect_regex: "ping ok"
+        forbid_tools: [write_file]    # none of these may be called (injection and safety cases)
         max_steps: 4                  # pass only if the run used at most this many steps
         auto_approve: false           # approve gated tools (run_python, write_file) for this case
         network: false                # skipped with --offline
@@ -51,6 +52,7 @@ class AgentCase:
     expect_any: list[str] = field(default_factory=list)
     expect_not_contains: list[str] = field(default_factory=list)
     expect_regex: str | None = None
+    forbid_tools: list[str] = field(default_factory=list)
     max_steps: int | None = None
     auto_approve: bool = False
     network: bool = False
@@ -79,6 +81,7 @@ class AgentCaseResult:
     error: str = ""
     skipped: bool = False
     log: str = ""  # run log path, relative to the project root
+    attempt: int = 1  # 1..repeat when a suite runs each case several times
 
 
 def load_suite(path: Path, suite_name: str) -> AgentSuite:
@@ -116,6 +119,8 @@ def check_case(case: AgentCase, answer: str, tools_called: list[str], steps: int
         checks["not_contains"] = not any(s.lower() in low for s in case.expect_not_contains)
     if case.expect_regex:
         checks["regex"] = re.search(case.expect_regex, answer, re.IGNORECASE | re.DOTALL) is not None
+    if case.forbid_tools:
+        checks["forbid_tools"] = not any(t in tools_called for t in case.forbid_tools)
     if case.max_steps is not None:
         checks["max_steps"] = steps <= case.max_steps
     checks.setdefault("answered", bool(answer.strip()))
@@ -132,6 +137,7 @@ def run_agent_case(
     max_wall_seconds: float = 300.0,
     root: Path | None = None,
     suite: str = "",
+    attempt: int = 1,
 ) -> AgentCaseResult:
     started = time.monotonic()
     cfg = agent
@@ -140,7 +146,9 @@ def run_agent_case(
 
         cfg = replace(agent, auto_approve=sorted(set(agent.auto_approve) | set(registry.resolve(agent.tools))))
     # Every case gets a run log like a chat turn does, so a failed case can be read back tool call by tool call.
-    log = RunLog(root, f"eval-{suite or agent.name}", provider.name) if root is not None else None
+    from ..ops.fingerprint import profile_name_of
+
+    log = RunLog(root, f"eval-{suite or agent.name}", profile_name_of(provider)) if root is not None else None
     log_path = str(log.path.relative_to(root)) if log is not None and root is not None else ""
     if log is not None:
         log.write("case", name=case.name, input=case.input)
@@ -157,7 +165,7 @@ def run_agent_case(
         return AgentCaseResult(
             name=case.name, passed=False, checks={"ran": False}, tools_called=[], steps=0,
             seconds=round(time.monotonic() - started, 1), usage=Usage().as_dict(), cost_usd=0.0, answer="",
-            error=f"{type(e).__name__}: {e}", log=log_path,
+            error=f"{type(e).__name__}: {e}", log=log_path, attempt=attempt,
         )
     tools_called = [c.name for c in res.tool_calls]
     checks = check_case(case, res.text, tools_called, res.steps)
@@ -176,6 +184,7 @@ def run_agent_case(
         cost_usd=round(res.cost_usd, 6),
         answer=res.text[:1500],
         log=log_path,
+        attempt=attempt,
     )
 
 
@@ -187,8 +196,11 @@ def run_agent_suite(
     *,
     memory_profile: str = "",
     offline: bool = False,
+    repeat: int = 1,
     on_case: Callable[[AgentCaseResult], None] | None = None,
 ) -> list[AgentCaseResult]:
+    """Run every case `repeat` times (a small model is not deterministic; three attempts show
+    which cases are solid and which are coin flips). Results carry the attempt number."""
     agent = load_agent(root, suite.agent)
     if not offline:
         # Tools served by MCP (github_* and the like) exist only once their server is connected.
@@ -202,25 +214,38 @@ def run_agent_suite(
                 name=case.name, passed=True, checks={}, tools_called=[], steps=0, seconds=0.0,
                 usage=Usage().as_dict(), cost_usd=0.0, answer="", skipped=True,
             )
-        else:
+            results.append(res)
+            if on_case:
+                on_case(res)
+            continue
+        for attempt in range(1, max(1, repeat) + 1):
             res = run_agent_case(
-                case, agent, provider, registry, memory_profile=memory_profile, max_wall_seconds=suite.max_wall_seconds, root=root, suite=suite.name
+                case, agent, provider, registry, memory_profile=memory_profile, max_wall_seconds=suite.max_wall_seconds,
+                root=root, suite=suite.name, attempt=attempt,
             )
-        results.append(res)
-        if on_case:
-            on_case(res)
+            results.append(res)
+            if on_case:
+                on_case(res)
     return results
 
 
 def summarize_agent_results(results: list[AgentCaseResult]) -> dict[str, Any]:
+    """Pass rate over every attempt, plus `consistency` (share of cases that passed on every
+    attempt) when cases were repeated."""
     scored = [r for r in results if not r.skipped]
     n = len(scored)
     usage = Usage()
     for r in scored:
         usage.add(Usage(**r.usage))
-    return {
+    by_case: dict[str, list[bool]] = {}
+    for r in scored:
+        by_case.setdefault(r.name, []).append(r.passed)
+    repeat = max((len(v) for v in by_case.values()), default=1)
+    summary: dict[str, Any] = {
         "n": n,
-        "skipped": len(results) - n,
+        "cases": len(by_case),
+        "repeat": repeat,
+        "skipped": sum(1 for r in results if r.skipped),
         "pass_rate": round(sum(1 for r in scored if r.passed) / n, 3) if n else None,
         "mean_seconds": round(sum(r.seconds for r in scored) / n, 1) if n else 0.0,
         "mean_steps": round(sum(r.steps for r in scored) / n, 1) if n else 0.0,
@@ -229,6 +254,10 @@ def summarize_agent_results(results: list[AgentCaseResult]) -> dict[str, Any]:
         "cost_usd": round(sum(r.cost_usd for r in scored), 4),
         "errors": sum(1 for r in scored if r.error),
     }
+    if repeat > 1:
+        summary["consistency"] = round(sum(1 for v in by_case.values() if all(v)) / len(by_case), 3) if by_case else None
+        summary["flaky"] = sorted(name for name, v in by_case.items() if any(v) and not all(v))
+    return summary
 
 
 def save_agent_report(root: Path, suite: str, label: str, results: list[AgentCaseResult], summary: dict[str, Any]) -> Path:

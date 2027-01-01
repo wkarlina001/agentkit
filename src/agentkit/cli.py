@@ -354,6 +354,33 @@ def doctor() -> None:
                 available_by_url[url] = None
                 warn(f"no server at {url} (profiles using it will fail). Start Ollama: `ollama serve`")
 
+    # Model build drift: the digest behind a tag can change with `ollama pull`. Compare with the
+    # pin in the profile (digest:) and with the build the last eval matrix ran on.
+    try:
+        from .evals.matrix import load_matrix, previous_matrix
+        from .ops.fingerprint import ollama_digest
+
+        last_builds: dict[str, str] = {}
+        last_path = previous_matrix(root)
+        if last_path is not None:
+            for c in load_matrix(last_path).cells:
+                if c.fingerprint.get("digest"):
+                    last_builds[c.profile] = str(c.fingerprint["digest"])
+        for p in models.profiles.values():
+            if p.provider != "openai_compat" or not p.base_url or not available_by_url.get(p.base_url):
+                continue
+            build = ollama_digest(p.base_url, p.model)
+            if build is None:
+                continue
+            if p.digest and not (build.startswith(p.digest[:12]) or p.digest.startswith(build)):
+                warn(f"{p.name}: pulled {p.model} is build {build}, pinned digest is {p.digest[:12]} (update the pin or pull the pinned build)")
+            elif p.name in last_builds and last_builds[p.name] != build:
+                warn(f"{p.name}: {p.model} changed since the last eval matrix ({last_builds[p.name]} → {build}); run `agentkit evals matrix`")
+            else:
+                good(f"{p.name}: {p.model} build {build}" + (" (pinned)" if p.digest else "") + (" (as in the last matrix)" if p.name in last_builds else ""))
+    except Exception as e:  # noqa: BLE001 - drift checks never break doctor
+        warn(f"model build check skipped: {e}")
+
     def model_present(url: str, name: str) -> bool | None:
         avail = available_by_url.get(url)
         if not avail:
@@ -805,6 +832,9 @@ def evals_run(
     no_rerank: bool = typer.Option(False, "--no-rerank", help="doc-qa: skip the reranker"),
     offline: bool = typer.Option(False, "--offline", help="Skip cases that need the network"),
     no_feedback: bool = typer.Option(False, "--no-feedback", help="triage: hand-written cases only, no recorded verdicts"),
+    repeat: int = typer.Option(1, "--repeat", "-r", min=1, max=5, help="agent suites: run each case this many times and report consistency"),
+    gate: bool = typer.Option(False, "--gate", help="Exit 1 when the pass rate drops by more than --gate-drop against the previous report of this suite and profile"),
+    gate_drop: float = typer.Option(0.1, "--gate-drop", min=0.0, max=1.0, help="Largest acceptable drop in pass rate for --gate"),
 ) -> None:
     """Run one eval suite and save a JSON report under evals/reports/."""
     root = _bootstrap()
@@ -884,11 +914,39 @@ def evals_run(
             if not r.passed:
                 console.print(f"      [dim]{(r.error or r.answer)[:240].replace(chr(10), ' ')}[/dim]")
 
-        results = run_agent_suite(suite, root, provider, default_registry, memory_profile=load_memory_profile(root), offline=offline, on_case=on_agent_case)
+        results = run_agent_suite(suite, root, provider, default_registry, memory_profile=load_memory_profile(root), offline=offline, repeat=repeat, on_case=on_agent_case)
         summary = summarize_agent_results(results)
         report = save_agent_report(root, name, label, results, summary)
         console.print(f"\n[bold]n={summary['n']} pass={summary['pass_rate']} mean={summary['mean_seconds']}s steps={summary['mean_steps']} cost≈${summary['cost_usd']:.4f}[/bold]")
+        if summary.get("consistency") is not None:
+            console.print(f"[bold]consistency={summary['consistency']} over {summary['repeat']} attempts[/bold]" + (f"  flaky: {', '.join(summary['flaky'])}" if summary["flaky"] else ""))
     console.print(f"[dim]report: {report.relative_to(root)}[/dim]")
+    if gate:
+        metric = _gate_metric(summary)
+        previous = [p for p in sorted((root / "evals" / "reports").glob(f"*-{name}-{label}.json")) if p.name != report.name]
+        if not previous or metric is None:
+            console.print("[dim]gate: no previous report to compare with[/dim]")
+            return
+        try:
+            before = _gate_metric(json.loads(previous[-1].read_text(encoding="utf-8")).get("summary") or {})
+        except (OSError, json.JSONDecodeError):
+            before = None
+        if before is None:
+            console.print("[dim]gate: previous report has no comparable metric[/dim]")
+            return
+        if before - metric > gate_drop:
+            console.print(f"[red]REGRESSION: {before * 100:.0f}% → {metric * 100:.0f}% (previous {previous[-1].name})[/red]")
+            raise typer.Exit(1)
+        console.print(f"[green]gate ok: {before * 100:.0f}% → {metric * 100:.0f}%[/green]")
+
+
+def _gate_metric(summary: dict) -> float | None:
+    """The pass rate an eval summary is gated on: agent and triage suites have pass_rate, doc-qa its keyword pass rate."""
+    for key in ("pass_rate", "keyword_pass_rate"):
+        v = summary.get(key)
+        if isinstance(v, (int, float)):
+            return float(v)
+    return None
 
 
 @evals_app.command("matrix")
@@ -896,12 +954,26 @@ def evals_matrix(
     suites: str | None = typer.Option(None, "--suites", "-s", help="Comma-separated suites (default: all under evals/)"),
     profiles: str | None = typer.Option(None, "--profiles", "-p", help="Comma-separated model profiles (default: the default profile)"),
     offline: bool = typer.Option(False, "--offline", help="Skip cases that need the network"),
-    notify: bool = typer.Option(False, "--notify", help="Compare with the previous matrix and send a system notification (for the weekly job)"),
+    repeat: int = typer.Option(1, "--repeat", "-r", min=1, max=5, help="agent suites: run each case this many times"),
+    notify: bool = typer.Option(False, "--notify", help="Compare with the previous matrix, add the operations summary, send a system notification (for the weekly job)"),
+    gate: bool = typer.Option(False, "--gate", help="Exit 1 when any cell drops by more than --gate-drop against the previous matrix"),
+    gate_drop: float = typer.Option(0.1, "--gate-drop", min=0.0, max=1.0),
     quiet: bool = typer.Option(False, "--quiet", "-q"),
 ) -> None:
     """Run every suite against every profile and write a Markdown table (pass rate, latency, cost)."""
     root = _bootstrap()
-    from .evals.matrix import compare_matrices, discover_suites, load_matrix, matrix_notification, previous_matrix, render_matrix, run_matrix, save_matrix
+    from .evals.matrix import (
+        compare_matrices,
+        discover_suites,
+        load_matrix,
+        matrix_notification,
+        previous_matrix,
+        regressions,
+        render_matrix,
+        run_matrix,
+        save_matrix,
+    )
+    from .ops.stats import ops_summary
 
     models = load_models(root)
     suite_names = [s.strip() for s in suites.split(",") if s.strip()] if suites else discover_suites(root)
@@ -917,29 +989,43 @@ def evals_matrix(
             _fail(str(e))
             return
     console.print(f"[dim]suites={suite_names} profiles={profile_names}{' offline' if offline else ''}[/dim]")
-    report = run_matrix(root, suite_names, profile_names, models, default_registry, make_provider=make_provider, offline=offline, progress=_progress_printer(quiet))
+    report = run_matrix(root, suite_names, profile_names, models, default_registry, make_provider=make_provider, offline=offline, repeat=repeat, progress=_progress_printer(quiet))
     md, js = save_matrix(root, report)
+    ops = ops_summary(root, 7)
+    with md.open("a", encoding="utf-8") as f:  # the matrix table doubles as the weekly operations record
+        f.write("\n" + ops.markdown())
     console.print()
     console.print(render_matrix(report), markup=False, highlight=False)
+    console.print(ops.line())
     console.print(f"[dim]{report.seconds:.0f}s · {md.relative_to(root)} · {js.relative_to(root)}[/dim]")
+    prev_path = previous_matrix(root, before=js) if (notify or gate) else None
+    previous = None
+    if prev_path is not None:
+        try:
+            previous = load_matrix(prev_path)
+        except (OSError, ValueError, TypeError) as e:
+            console.print(f"[yellow]could not read {prev_path.name}: {e}[/yellow]")
+    changes = compare_matrices(previous, report) if previous else []
+    if previous:
+        console.print(f"[dim]vs {prev_path.name}: {'; '.join(changes) if changes else 'no changes'}[/dim]")
     if notify:
         from .watch.deliver import system_notify
 
-        prev_path = previous_matrix(root, before=js)
-        changes: list[str] = []
-        if prev_path is not None:
-            try:
-                changes = compare_matrices(load_matrix(prev_path), report)
-            except (OSError, ValueError, TypeError) as e:
-                console.print(f"[yellow]could not compare with {prev_path.name}: {e}[/yellow]")
-            else:
-                console.print(f"[dim]vs {prev_path.name}: {'; '.join(changes) if changes else 'no changes'}[/dim]")
         title, body = matrix_notification(report, changes)
         try:
-            system_notify(title, body)
+            system_notify(title, f"{body} · {ops.line()}"[:600])
             console.print(f"[dim]notified: {title}[/dim]")
         except Exception as e:  # noqa: BLE001 - a failed notification must not fail the job
             console.print(f"[yellow]notification failed: {e}[/yellow]")
+    if gate:
+        if previous is None:
+            console.print("[dim]gate: no previous matrix to compare with[/dim]")
+            return
+        worse = regressions(previous, report, max_drop=gate_drop)
+        if worse:
+            console.print("[red]REGRESSION: " + "; ".join(worse) + "[/red]")
+            raise typer.Exit(1)
+        console.print("[green]gate ok: no cell dropped by more than " + f"{gate_drop * 100:.0f} points[/green]")
 
 
 @evals_app.command("report")
@@ -953,6 +1039,86 @@ def evals_report(path: Path | None = typer.Argument(None, help="A matrix .md und
             return
         path = candidates[-1]
     console.print(path.read_text(encoding="utf-8"), markup=False, highlight=False)
+
+
+# ------------------------------------------------------------------ operations
+
+
+@app.command()
+def stats(
+    days: int = typer.Option(7, "--days", "-d", min=1, help="Window in days"),
+    agent: str | None = typer.Option(None, "--agent", "-a", help="Only this agent (chat, serve and eval runs of it)"),
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable output"),
+    markdown: bool = typer.Option(False, "--markdown", help="Markdown table, as appended to matrix reports"),
+) -> None:
+    """Operational statistics from the run logs: runs, failures, latency percentiles, tool errors, escalations, ratings, model builds."""
+    root = _bootstrap()
+    from .ops.stats import ops_summary
+
+    s = ops_summary(root, days, agent=agent)
+    if as_json:
+        console.print_json(json.dumps(s.as_dict(), default=str))
+        return
+    if markdown:
+        console.print(s.markdown(), markup=False, highlight=False)
+        return
+    console.print(s.line())
+    if not s.agents:
+        return
+    table = Table(title=f"Agents, last {days} days (since {s.since}); --markdown for steps and compactions too")
+    table.add_column("agent", no_wrap=True)
+    for col in ("runs", "failed", "p50 s", "p95 s", "tool err", "escal."):
+        table.add_column(col, justify="right")
+    table.add_column("models", overflow="fold")
+    for a in s.agents:
+        models = ", ".join(f"{m} ×{n}" if len(a.models) > 1 else m for m, n in sorted(a.models.items()))
+        failed = f"[red]{a.failed}[/red]" if a.failed else "0"
+        table.add_row(a.agent, str(a.runs), failed, f"{a.p50_seconds:.0f}", f"{a.p95_seconds:.0f}",
+                      f"{a.tool_errors}/{a.tool_calls}", str(a.escalations), models)
+    console.print(table)
+
+
+@app.command()
+def prune(
+    days: int | None = typer.Option(None, "--days", min=1, help="Delete what is older than this (default: ops.retention_days in config/models.yaml)"),
+    episodes: bool = typer.Option(True, "--episodes/--no-episodes", help="Also delete unrated episodes older than the window"),
+    reports: bool = typer.Option(True, "--reports/--no-reports", help="Also delete per-run eval JSON older than the window (matrix tables stay)"),
+    dry_run: bool = typer.Option(False, "--dry-run", "-n", help="Show what would go"),
+    yes: bool = typer.Option(False, "--yes", "-y"),
+) -> None:
+    """Retention: remove old run logs, per-run eval reports and unrated episodes."""
+    root = _bootstrap()
+    from .config import load_ops_config
+    from .ops.prune import prune_reports, prune_runs
+
+    window = days or load_ops_config(root).retention_days
+    folders = prune_runs(root, window, dry_run=True)
+    files = prune_reports(root, window, dry_run=True) if reports else []
+    n_files = sum(len(list(f.glob("*.jsonl"))) for f in folders)
+    console.print(f"older than {window} days: {len(folders)} run-log days ({n_files} files), {len(files)} eval reports" + (", unrated episodes" if episodes else ""))
+    if dry_run:
+        for f in folders:
+            console.print(f"  [dim]{f.relative_to(root)}/[/dim]")
+        for f in files:
+            console.print(f"  [dim]{f.relative_to(root)}[/dim]")
+        return
+    if not (folders or files or episodes):
+        return
+    if not yes and not typer.confirm("delete?", default=False):
+        return
+    prune_runs(root, window)
+    if reports:
+        prune_reports(root, window)
+    removed = 0
+    if episodes:
+        from .harness.context import open_episodes
+
+        store = open_episodes(root)
+        try:
+            removed = store.prune(window)
+        finally:
+            store.close()
+    console.print(f"removed {len(folders)} run-log days, {len(files)} eval reports, {removed} episodes")
 
 
 # ----------------------------------------------------------------------- serve

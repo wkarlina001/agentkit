@@ -84,6 +84,7 @@ class ModelProfile:
     context_window: int = 32_768
     input_cost_per_mtok: float = 0.0
     output_cost_per_mtok: float = 0.0
+    digest: str | None = None  # optional pin of the model build (Ollama digest prefix); doctor warns when the pulled build differs
     extra: dict[str, Any] = field(default_factory=dict)
 
     _KNOWN = (
@@ -97,6 +98,7 @@ class ModelProfile:
         "context_window",
         "input_cost_per_mtok",
         "output_cost_per_mtok",
+        "digest",
     )
 
     @classmethod
@@ -295,6 +297,22 @@ def load_episodes_config(root: Path) -> EpisodesConfig:
     raw = yaml.safe_load(path.read_text()) if path.exists() else {}
     section = (raw or {}).get("episodes") or {}
     return EpisodesConfig(**_pick(section, EpisodesConfig)) if isinstance(section, dict) else EpisodesConfig()
+
+
+@dataclass
+class OpsConfig:
+    """Operations (agentkit stats / prune, run logs). `redact_logs` masks emails, credentials and
+    home paths in run logs as they are written; `retention_days` is the default for `agentkit prune`."""
+
+    redact_logs: bool = False
+    retention_days: int = 90
+
+
+def load_ops_config(root: Path) -> OpsConfig:
+    path = root / "config" / "models.yaml"
+    raw = yaml.safe_load(path.read_text()) if path.exists() else {}
+    section = (raw or {}).get("ops") or {}
+    return OpsConfig(**_pick(section, OpsConfig)) if isinstance(section, dict) else OpsConfig()
 
 
 def _pick(raw: dict[str, Any], cls: type) -> dict[str, Any]:

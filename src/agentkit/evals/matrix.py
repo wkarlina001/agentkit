@@ -36,6 +36,7 @@ class Cell:
     error: str = ""
     report: str = ""
     skipped: int = 0
+    fingerprint: dict[str, Any] = field(default_factory=dict)  # agent/skills/memory hashes, model and build digest
 
 
 @dataclass
@@ -70,11 +71,13 @@ def run_cell(
     registry: ToolRegistry,
     *,
     offline: bool = False,
+    repeat: int = 1,
     progress: Progress | None = None,
 ) -> Cell:
     say = progress or (lambda stage, msg: None)
     cell = Cell(suite=suite, profile=profile_name, model=provider.model)
     memory = load_memory_profile(root)
+    agent_name = suite
 
     def rel(p: Path) -> str:  # report paths stay relative: the JSON may be committed or shared
         return str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
@@ -113,8 +116,9 @@ def run_cell(
             from .agents import load_suite, run_agent_suite, save_agent_report, summarize_agent_results
 
             s = load_suite(root / "evals" / suite / "cases.yaml", suite)
+            agent_name = s.agent
             results = run_agent_suite(
-                s, root, provider, registry, memory_profile=memory, offline=offline,
+                s, root, provider, registry, memory_profile=memory, offline=offline, repeat=repeat,
                 on_case=lambda r: say("case", f"{suite}/{r.name}: {'skip' if r.skipped else ('pass' if r.passed else 'FAIL')} {r.seconds}s"),
             )
             summary = summarize_agent_results(results)
@@ -125,11 +129,19 @@ def run_cell(
             cell.input_tokens, cell.output_tokens = summary["input_tokens"], summary["output_tokens"]
             cell.cost_usd = summary["cost_usd"]
             cell.detail = f"mean steps {summary['mean_steps']}" + (f" · errors {summary['errors']}" if summary["errors"] else "")
+            if summary.get("consistency") is not None:
+                cell.detail += f" · consistency {summary['consistency']} over {summary['repeat']} attempts"
             cell.report = rel(save_agent_report(root, suite, profile_name, results, summary))
     except (ConfigError, FileNotFoundError, OSError, ValueError) as e:
         cell.error = f"{type(e).__name__}: {e}"
     except Exception as e:  # noqa: BLE001 - one broken cell must not kill the matrix
         cell.error = f"{type(e).__name__}: {e}"
+    try:
+        from ..ops.fingerprint import fingerprint_for
+
+        cell.fingerprint = fingerprint_for(root, agent_name, profile_name)
+    except Exception:  # noqa: BLE001
+        cell.fingerprint = {}
     return cell
 
 
@@ -142,6 +154,7 @@ def run_matrix(
     *,
     make_provider: Callable[[Any], Provider],
     offline: bool = False,
+    repeat: int = 1,
     progress: Progress | None = None,
 ) -> MatrixReport:
     say = progress or (lambda stage, msg: None)
@@ -156,7 +169,7 @@ def run_matrix(
             continue
         for suite in suites:
             say("cell", f"{suite} × {pname} ({provider.model})")
-            cell = run_cell(suite, root, pname, provider, registry, offline=offline, progress=progress)
+            cell = run_cell(suite, root, pname, provider, registry, offline=offline, repeat=repeat, progress=progress)
             say("cell", f"{suite} × {pname}: pass {cell.pass_rate} · {cell.mean_seconds}s/case" + (f" · {cell.error}" if cell.error else ""))
             report.cells.append(cell)
     report.seconds = round(time.monotonic() - started, 1)
@@ -199,9 +212,26 @@ def render_matrix(report: MatrixReport) -> str:
             continue
         extra = f" · {c.detail}" if c.detail else ""
         tokens = f" · in {c.input_tokens:,} / out {c.output_tokens:,}" if c.input_tokens else ""
-        lines.append(f"- {c.suite} × {c.profile} ({c.model}): {c.n} cases, pass {_pct(c.pass_rate)}{extra}{tokens}")
+        build = f" · build {c.fingerprint['digest']}" if c.fingerprint.get("digest") else ""
+        prompt = f" · agent {str(c.fingerprint['agent'])[:7]}" if c.fingerprint.get("agent") else ""
+        lines.append(f"- {c.suite} × {c.profile} ({c.model}{build}{prompt}): {c.n} cases, pass {_pct(c.pass_rate)}{extra}{tokens}")
     lines.append("")
     return "\n".join(lines)
+
+
+def regressions(prev: MatrixReport, cur: MatrixReport, *, max_drop: float = 0.1) -> list[str]:
+    """Cells that got worse: pass rate down by more than `max_drop`, or an error where there was none."""
+    out: list[str] = []
+    for c in cur.cells:
+        p = prev.cell(c.suite, c.profile)
+        if p is None:
+            continue
+        label = f"{c.suite} × {c.profile}"
+        if c.error and not p.error:
+            out.append(f"{label}: error: {c.error[:80]}")
+        elif c.pass_rate is not None and p.pass_rate is not None and p.pass_rate - c.pass_rate > max_drop:
+            out.append(f"{label}: {_pct(p.pass_rate)} → {_pct(c.pass_rate)}")
+    return out
 
 
 def save_matrix(root: Path, report: MatrixReport) -> tuple[Path, Path]:
