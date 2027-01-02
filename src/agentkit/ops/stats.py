@@ -44,6 +44,8 @@ class RunSummary:
     output_tokens: int
     model: str
     digest: str
+    blocked: int = 0  # tool calls refused by a gate or the untrusted-content policy
+    suspects: int = 0  # tool results that addressed the model directly
 
 
 def summarize_run(path: Path) -> RunSummary | None:
@@ -91,6 +93,8 @@ def summarize_run(path: Path) -> RunSummary | None:
         output_tokens=int(usage.get("output_tokens") or 0),
         model=str(fp.get("model") or ""),
         digest=str(fp.get("digest") or ""),
+        blocked=int((done or {}).get("blocked") or 0),
+        suspects=int((done or {}).get("suspects") or 0),
     )
 
 
@@ -138,6 +142,8 @@ class AgentStats:
     compactions: int = 0
     tool_compressions: int = 0
     verify_failures: int = 0
+    blocked: int = 0
+    suspects: int = 0
     cost_usd: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -169,6 +175,8 @@ def aggregate(runs: list[RunSummary]) -> list[AgentStats]:
         st.compactions = sum(r.compactions for r in rs)
         st.tool_compressions = sum(r.tool_compressions for r in rs)
         st.verify_failures = sum(1 for r in rs if r.verified is False)
+        st.blocked = sum(r.blocked for r in rs)
+        st.suspects = sum(r.suspects for r in rs)
         st.cost_usd = round(sum(r.cost_usd for r in rs), 4)
         st.input_tokens = sum(r.input_tokens for r in rs)
         st.output_tokens = sum(r.output_tokens for r in rs)
@@ -218,6 +226,8 @@ class OpsSummary:
     ratings_good: int
     ratings_bad: int
     cost_usd: float
+    blocked: int = 0
+    suspects: int = 0
     agents: list[AgentStats] = field(default_factory=list)
 
     @property
@@ -231,6 +241,8 @@ class OpsSummary:
             f"Last {self.days} days: {self.runs} runs, {self.failed} failed ({self.failure_rate * 100:.0f}%), "
             f"p50 {self.p50_seconds:.0f} s, p95 {self.p95_seconds:.0f} s, {self.escalations} escalations, "
             f"{self.tool_errors} tool errors in {self.tool_calls} calls, ratings {self.ratings_good} good / {self.ratings_bad} bad"
+            + (f", {self.blocked} blocked calls" if self.blocked else "")
+            + (f", {self.suspects} suspect results" if self.suspects else "")
             + (f", cost ${self.cost_usd:.2f}" if self.cost_usd else "")
         )
 
@@ -238,14 +250,14 @@ class OpsSummary:
         lines = [f"## Operations, last {self.days} days", "", self.line(), ""]
         if self.agents:
             lines += [
-                "| agent | runs | failed | p50 s | p95 s | steps | tool errors | escalations | compactions | models |",
-                "|---|---|---|---|---|---|---|---|---|---|",
+                "| agent | runs | failed | p50 s | p95 s | steps | tool errors | blocked | suspect | escalations | compactions | models |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|",
             ]
             for a in self.agents:
                 models = ", ".join(f"{m} ×{n}" if len(a.models) > 1 else m for m, n in sorted(a.models.items()))
                 lines.append(
                     f"| {a.agent} | {a.runs} | {a.failed} | {a.p50_seconds:.0f} | {a.p95_seconds:.0f} | {a.mean_steps} | "
-                    f"{a.tool_errors}/{a.tool_calls} | {a.escalations} | {a.compactions} | {models} |"
+                    f"{a.tool_errors}/{a.tool_calls} | {a.blocked} | {a.suspects} | {a.escalations} | {a.compactions} | {models} |"
                 )
         lines.append("")
         return "\n".join(lines)
@@ -278,6 +290,8 @@ def ops_summary(root: Path, days: int = 7, *, agent: str | None = None, today: d
         ratings_good=good,
         ratings_bad=bad,
         cost_usd=round(sum(r.cost_usd for r in runs), 4),
+        blocked=sum(r.blocked for r in runs),
+        suspects=sum(r.suspects for r in runs),
         agents=aggregate(runs),
     )
 

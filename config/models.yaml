@@ -37,6 +37,15 @@ profiles:
     context_window: 16384
     # digest: 500a1f067a9f        # optional pin (first 12 hex of `ollama list` digest); doctor warns when the pulled build differs
 
+  local-fast:                   # same model, thinking off: compare with `agentkit evals run <suite> -p local-fast`
+    provider: openai_compat
+    base_url: ${OLLAMA_BASE_URL:-http://localhost:11434/v1}
+    model: qwen3:8b
+    native_tools: true
+    effort: none
+    max_tokens: 4096
+    context_window: 16384
+
   local-small:                  # triage and extraction; thinking off for speed
     provider: openai_compat
     base_url: ${OLLAMA_BASE_URL:-http://localhost:11434/v1}

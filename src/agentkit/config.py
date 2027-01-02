@@ -168,6 +168,10 @@ class AgentConfig:
     compact_at_tokens: int | None = None  # compact the conversation above this; default 60% of the model's window
     escalate_to: str | None = None  # model profile to retry on when a run fails (see harness.context)
     max_tool_result_chars: int = 8000  # longer tool results are shortened to what bears on the request; 0 disables
+    # After external content (a file, a page, search results, command output) has entered the
+    # conversation, a tool that changes something runs only if the plan named it, auto_approve
+    # lists it, or a human confirms it. A blanket --yes does not count. See harness.loop.Guard.
+    guard: bool = True
 
 
 def agents_dir(root: Path) -> Path:
@@ -205,6 +209,7 @@ def load_agent(root: Path, name: str) -> AgentConfig:
         compact_at_tokens=int(raw["compact_at_tokens"]) if raw.get("compact_at_tokens") else None,
         escalate_to=raw.get("escalate_to") or None,
         max_tool_result_chars=int(raw.get("max_tool_result_chars", 8000)),
+        guard=bool(raw.get("guard", True)),
     )
 
 

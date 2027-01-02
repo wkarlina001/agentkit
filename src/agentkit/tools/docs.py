@@ -12,7 +12,7 @@ from ..rag.answer import format_passages
 from ..rag.service import get_rag_service
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def query_docs(
     query: Annotated[str, Field(description="What to look for, phrased as a question or key phrase")],
     k: Annotated[int, Field(description="Number of passages to return", ge=1, le=12)] = 6,
@@ -37,7 +37,7 @@ def list_docs() -> str:
     return "\n".join(f"- {d['title']} ({Path(d['source']).name}, {d['n_pages']} pages)" for d in docs)
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def read_pages(
     doc: Annotated[str, Field(description="Part of the document title or filename")],
     start: Annotated[int, Field(description="First page to read (1-based)", ge=1)],

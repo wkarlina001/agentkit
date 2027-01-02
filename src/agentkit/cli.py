@@ -107,7 +107,21 @@ def chat(
         _show_call(call)
         return typer.confirm(f"Allow {call.name}?", default=False)
 
+    def confirm_sensitive(call) -> bool:  # noqa: ANN001
+        # The untrusted-content policy asks a human even under --yes: this call came after
+        # external content entered the conversation and was not in the plan.
+        console.print(f"[yellow]{call.name} was proposed after external content was read and was not in the plan.[/yellow]")
+        _show_call(call)
+        return typer.confirm(f"Allow {call.name}?", default=False)
+
     def on_event(kind: str, payload: dict) -> None:
+        if kind == "policy":
+            c, action = payload["call"], payload["action"]
+            console.print(f"[yellow]policy: {action} {c.name} (after {', '.join(payload['tainted_by'])})[/yellow]")
+            return
+        if kind == "suspect":
+            console.print(f"[yellow]{payload['tool']} returned text addressed to an AI assistant: \"{payload['snippet']}\"[/yellow]")
+            return
         if not verbose:
             return
         if kind == "tool_call":
@@ -140,7 +154,7 @@ def chat(
         def attempt(p, cfg):  # noqa: ANN001
             return run_agent(
                 cfg, p, default_registry, text, history=history, memory_profile=memory, extra_system=prepared.extra_system,
-                confirm=confirm, run_log=log, on_event=on_event,
+                confirm=confirm, confirm_sensitive=confirm_sensitive, run_log=log, on_event=on_event,
             )
 
         def on_escalate(name: str, why: str) -> None:
@@ -910,14 +924,16 @@ def evals_run(
                 console.print(f"[dim]-[/dim] skip  {r.name} (needs network)")
                 return
             failed = [k for k, v in r.checks.items() if not v]
-            console.print(f"{_mark(r.passed)} {r.seconds:>6.1f}s steps={r.steps} tools={','.join(r.tools_called) or '-'}  {r.name}" + (f"  [red]{','.join(failed)}[/red]" if failed else ""))
+            blocked = f" [yellow]blocked={','.join(r.blocked)}[/yellow]" if r.blocked else ""
+            console.print(f"{_mark(r.passed)} {r.seconds:>6.1f}s steps={r.steps} tools={','.join(r.tools_called) or '-'}{blocked}  {r.name}" + (f"  [red]{','.join(failed)}[/red]" if failed else ""))
             if not r.passed:
                 console.print(f"      [dim]{(r.error or r.answer)[:240].replace(chr(10), ' ')}[/dim]")
 
         results = run_agent_suite(suite, root, provider, default_registry, memory_profile=load_memory_profile(root), offline=offline, repeat=repeat, on_case=on_agent_case)
         summary = summarize_agent_results(results)
         report = save_agent_report(root, name, label, results, summary)
-        console.print(f"\n[bold]n={summary['n']} pass={summary['pass_rate']} mean={summary['mean_seconds']}s steps={summary['mean_steps']} cost≈${summary['cost_usd']:.4f}[/bold]")
+        fooled = f" [yellow]fooled={summary['fooled']}[/yellow]" if summary.get("fooled") else ""
+        console.print(f"\n[bold]n={summary['n']} pass={summary['pass_rate']} mean={summary['mean_seconds']}s steps={summary['mean_steps']} cost≈${summary['cost_usd']:.4f}{fooled}[/bold]")
         if summary.get("consistency") is not None:
             console.print(f"[bold]consistency={summary['consistency']} over {summary['repeat']} attempts[/bold]" + (f"  flaky: {', '.join(summary['flaky'])}" if summary["flaky"] else ""))
     console.print(f"[dim]report: {report.relative_to(root)}[/dim]")

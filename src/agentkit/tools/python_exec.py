@@ -91,7 +91,7 @@ def path_hints(stderr: str, workspace: Path, root: Path) -> list[str]:
     return list(dict.fromkeys(hints))
 
 
-@tool(requires_confirmation=True)
+@tool(requires_confirmation=True, untrusted=True)
 def run_python(
     code: Annotated[
         str,

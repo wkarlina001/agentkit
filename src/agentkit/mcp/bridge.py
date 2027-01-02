@@ -79,6 +79,7 @@ def connect_server(spec: McpServerSpec, registry: ToolRegistry | None = None) ->
                 read_only=read_only,
                 # Anything that is not declared read-only may change the outside world: ask.
                 requires_confirmation=spec.confirm_all or not read_only,
+                untrusted=True,  # an external server's results are external content
             )
             conn.registered.append(name)
     atexit.register(conn.close)

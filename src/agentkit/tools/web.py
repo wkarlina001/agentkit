@@ -24,7 +24,7 @@ def _format(items, snippet_chars: int = 240) -> str:  # noqa: ANN001
     return "\n".join(lines)
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def search_web(
     query: Annotated[str, Field(description="Search query; specific terms work better than questions")],
     max_results: Annotated[int, Field(description="How many results to return", ge=1, le=10)] = 5,
@@ -37,7 +37,7 @@ def search_web(
     return _format(items) if items else "No results; try other or fewer terms."
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def fetch_url(
     url: Annotated[str, Field(description="Full http(s) URL of a web page or PDF")],
     max_chars: Annotated[int, Field(description="Maximum characters of main text to return", ge=500, le=20000)] = 6000,

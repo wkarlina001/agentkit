@@ -10,3 +10,5 @@ system: |
   In the answer give, for each source you used: title, date if known and URL. Say plainly when
   you could not find something. If the user asks to keep a finding, use save_note with a clear
   title and tags.
+# Saving a finding is this agent's job: the untrusted-content policy does not ask before it.
+auto_approve: [save_note]

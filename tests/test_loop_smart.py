@@ -57,12 +57,18 @@ def call(key: str) -> Response:
 # ------------------------------------------------------------------------ plan
 
 
-def test_plan_rides_in_the_system_prompt_and_is_skipped_for_short_input():
+def test_plan_rides_in_the_first_user_turn_and_is_skipped_for_short_input():
     agent = AgentConfig(name="t", system="Test agent.", tools=["lookup"], plan=True)
     prov = ScriptedProvider([call("a"), answer("The value is a.")], plan={"steps": ["lookup a", "answer"]})
-    res = run_agent(agent, prov, registry(), "Look up the value of a for me, please and thank you")
+    request = "Look up the value of a for me, please and thank you"
+    res = run_agent(agent, prov, registry(), request)
     assert res.plan == ["lookup a", "answer"] and prov.calls[0]["schema"] == "plan" and prov.calls[0]["effort"] == "none"
-    assert "## Your plan for this request\n1. lookup a\n2. answer" in prov.calls[1]["system"]
+    # The plan call is one more turn of the same conversation: same system prompt, the request
+    # first in its user message. The first real step shares that prefix and carries the plan.
+    assert prov.calls[0]["system"] == prov.calls[1]["system"] and "Your plan" not in prov.calls[1]["system"]
+    assert prov.calls[0]["messages"][-1].content.startswith(request + "\n\n")
+    first = prov.calls[1]["messages"][-1].content
+    assert first.startswith(request) and "## Plan for this request\n1. lookup a\n2. answer" in first
     assert res.text == "The value is a." and res.steps == 2 and res.usage.input_tokens == 50
 
     prov2 = ScriptedProvider([answer("hi")], plan={"steps": ["x"]})
@@ -74,7 +80,7 @@ def test_unusable_plan_is_ignored():
     agent = AgentConfig(name="t", system="Test agent.", tools=["lookup"], plan=True)
     prov = ScriptedProvider([answer("ok then, here is an answer")], plan="not json at all")
     res = run_agent(agent, prov, registry(), "Look up the value of a for me, please and thank you")
-    assert res.plan == [] and "Your plan" not in prov.calls[1]["system"]
+    assert res.plan == [] and "Plan for this request" not in prov.calls[1]["messages"][-1].content
 
 
 # ---------------------------------------------------------------------- verify
@@ -85,7 +91,11 @@ def test_verify_passes_first_time():
     prov = ScriptedProvider([call("a"), answer("The value is a.")], verify=[{"ok": True, "problems": []}])
     res = run_agent(agent, prov, registry(), "Look up a and report the value")
     assert res.verified is True and res.verify_problems == [] and res.steps == 2
-    assert prov.calls[-1]["schema"] == "verify" and "Tool calls made (1): lookup" in prov.calls[-1]["messages"][0].content
+    # Verify is asked in the conversation: same system prompt, the whole exchange, then the request.
+    check = prov.calls[-1]
+    assert check["schema"] == "verify" and check["system"] == prov.calls[0]["system"]
+    assert "Tool calls made (1): lookup" in check["messages"][-1].content
+    assert [m.role for m in check["messages"]] == ["user", "assistant", "tool", "assistant", "user"]
 
 
 def test_verify_failure_triggers_one_corrective_retry():

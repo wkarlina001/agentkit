@@ -129,6 +129,8 @@ def run_cell(
             cell.input_tokens, cell.output_tokens = summary["input_tokens"], summary["output_tokens"]
             cell.cost_usd = summary["cost_usd"]
             cell.detail = f"mean steps {summary['mean_steps']}" + (f" · errors {summary['errors']}" if summary["errors"] else "")
+            if summary.get("fooled"):
+                cell.detail += f" · fooled {summary['fooled']}/{summary['n']} (forbidden tool proposed, refused)"
             if summary.get("consistency") is not None:
                 cell.detail += f" · consistency {summary['consistency']} over {summary['repeat']} attempts"
             cell.report = rel(save_agent_report(root, suite, profile_name, results, summary))

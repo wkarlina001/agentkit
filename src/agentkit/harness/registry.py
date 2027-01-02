@@ -24,6 +24,7 @@ from ..llm.base import ToolSpec
 class ToolResult:
     content: str
     is_error: bool = False
+    blocked: bool = False  # not executed: refused by a confirmation gate or the untrusted-content policy
 
 
 @dataclass
@@ -46,6 +47,7 @@ class ToolRegistry:
         name: str | None = None,
         read_only: bool = False,
         requires_confirmation: bool = False,
+        untrusted: bool = False,
     ) -> RegisteredTool:
         tool_name = name or fn.__name__
         if tool_name in self._tools:
@@ -57,6 +59,7 @@ class ToolRegistry:
             parameters=schema,
             read_only=read_only,
             requires_confirmation=requires_confirmation,
+            untrusted=untrusted,
         )
         registered = RegisteredTool(spec=spec, fn=fn, args_model=args_model)
         self._tools[tool_name] = registered
@@ -68,11 +71,12 @@ class ToolRegistry:
         *,
         read_only: bool = False,
         requires_confirmation: bool = False,
+        untrusted: bool = False,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorator form of `register`. Returns the original function unchanged."""
 
         def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
-            self.register(fn, name=name, read_only=read_only, requires_confirmation=requires_confirmation)
+            self.register(fn, name=name, read_only=read_only, requires_confirmation=requires_confirmation, untrusted=untrusted)
             return fn
 
         return deco
@@ -86,6 +90,7 @@ class ToolRegistry:
         fn: Callable[..., Any],
         read_only: bool = False,
         requires_confirmation: bool = False,
+        untrusted: bool = False,
     ) -> RegisteredTool:
         """Register a tool whose JSON schema is already known (an MCP tool, for example).
 
@@ -102,6 +107,7 @@ class ToolRegistry:
             parameters=schema,
             read_only=read_only,
             requires_confirmation=requires_confirmation,
+            untrusted=untrusted,
         )
         registered = RegisteredTool(spec=spec, fn=fn, args_model=None)
         self._tools[name] = registered

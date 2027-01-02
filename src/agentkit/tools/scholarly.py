@@ -12,7 +12,7 @@ from ..watch.sources import fetch_arxiv, fetch_openalex, fetch_semantic_scholar,
 from .web import _format
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def search_arxiv(
     query: Annotated[str, Field(description='arXiv query, e.g. abs:"air traffic" AND abs:"language model", or plain keywords')],
     max_results: Annotated[int, Field(ge=1, le=25)] = 8,
@@ -26,7 +26,7 @@ def search_arxiv(
     return _format(items, 400) if items else "No arXiv results."
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def search_semantic_scholar(
     query: Annotated[str, Field(description="Keyword query")],
     max_results: Annotated[int, Field(ge=1, le=25)] = 8,
@@ -39,7 +39,7 @@ def search_semantic_scholar(
     return _format(items, 400) if items else "No Semantic Scholar results."
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def search_openalex(
     query: Annotated[str, Field(description="Keyword query")],
     max_results: Annotated[int, Field(ge=1, le=25)] = 8,

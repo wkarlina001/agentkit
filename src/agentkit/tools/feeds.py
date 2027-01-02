@@ -12,7 +12,7 @@ from ..watch.sources import fetch_github, fetch_hn, fetch_rss, make_client, sinc
 from .web import _format
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def read_rss(
     url: Annotated[str, Field(description="RSS or Atom feed URL")],
     max_items: Annotated[int, Field(ge=1, le=30)] = 10,
@@ -25,7 +25,7 @@ def read_rss(
     return _format(items) if items else "No entries in that window."
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def search_hn(
     query: Annotated[str, Field(description="Keywords")],
     days: Annotated[int, Field(ge=1, le=3650)] = 30,
@@ -39,7 +39,7 @@ def search_hn(
     return _format(items) if items else "No Hacker News stories matched."
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def search_github(
     query: Annotated[str, Field(description="Repository search keywords")],
     days: Annotated[int, Field(description="Repositories created within this many days", ge=1, le=3650)] = 90,

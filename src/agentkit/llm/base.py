@@ -39,6 +39,7 @@ class ToolSpec:
     parameters: dict[str, Any]  # JSON schema for the arguments object
     read_only: bool = False  # safe to run in parallel with other read-only tools
     requires_confirmation: bool = False  # ask a human before running
+    untrusted: bool = False  # returns content from outside the conversation: files, pages, search results, command output
 
 
 @dataclass

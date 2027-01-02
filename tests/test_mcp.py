@@ -56,6 +56,7 @@ def test_bridge_registers_tools_with_confirmation_rules():
         assert conn.registered == ["fake_echo", "fake_delete_everything"]
         echo = reg.get("fake_echo")
         assert echo.spec.read_only and not echo.spec.requires_confirmation
+        assert echo.spec.untrusted  # an external server's output is external content
         assert "MCP server: fake" in echo.spec.description
         assert echo.spec.parameters["required"] == ["text"]
         delete = reg.get("fake_delete_everything")

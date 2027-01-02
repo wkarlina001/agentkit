@@ -11,7 +11,7 @@ from ..sandbox import clip
 from .files import policy
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def profile_dataset(
     path: Annotated[str, Field(description="CSV, TSV, parquet, feather, JSON lines or Excel file")],
     target: Annotated[str | None, Field(description="Target column, if known; otherwise it is inferred from the name")] = None,

@@ -107,7 +107,7 @@ def _pdf_text(p: Path, max_pages: int) -> str:
 # -------------------------------------------------------------------------------- tools
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def read_file(
     path: Annotated[str, Field(description="File path; relative paths are under the project root")],
     start_line: Annotated[int, Field(description="First line to return (1-based)", ge=1)] = 1,
@@ -185,7 +185,7 @@ def list_dir(
     return f"{p} ({len(rows)} entries)\n" + "\n".join(rows) + more if rows else f"{p}: nothing matches {pattern}"
 
 
-@tool(read_only=True)
+@tool(read_only=True, untrusted=True)
 def search_files(
     pattern: Annotated[str, Field(description="Regular expression to look for (case-insensitive)")],
     path: Annotated[str, Field(description="Folder to search; '.' is the project root")] = ".",

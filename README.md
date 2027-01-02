@@ -347,7 +347,8 @@ uv run agentkit stats --days 7                  # runs, failures, p50/p95 latenc
 uv run agentkit stats --markdown                # the table that every matrix report ends with
 uv run agentkit runs --show runs/2027-01-01/task-runner-….jsonl   # one run, fingerprint first
 uv run agentkit evals run assistant --repeat 3 --gate     # three attempts per case; exit 1 on a drop against the last report
-uv run agentkit evals run injection --repeat 3            # prompt-injection suite
+uv run agentkit evals run injection --repeat 3            # prompt-injection suite: pass rate plus how often the model was fooled
+uv run agentkit evals run task-runner -p local-fast       # same model, thinking off: compare pass rate and seconds per case
 uv run agentkit prune --dry-run                 # what would go: run logs, per-run eval JSON, unrated episodes older than 90 days
 scripts/install_hooks.sh                        # pre-commit hook: refuse credentials and personal data
 scripts/release.sh 0.2.0                        # tests, secrets scan, eval matrix as the gate, CHANGELOG entry, tag
@@ -367,12 +368,36 @@ previous report for the same suite and profile and exits 1 on a drop of more
 than ten points (`--gate-drop`). `evals matrix --gate` does the same per cell,
 and `scripts/release.sh` uses it as the release gate.
 
+**Untrusted content.** Tools that bring text in from outside (files, pages,
+search results, documents, command output, every MCP tool) are marked as
+such. Once one of them has run, a tool that changes something runs only if the
+plan named it before anything was read, the agent's own `auto_approve` lists
+it, or a human confirms it. `--yes` does not count: it approves your intent,
+not a document's. Unattended runs (API, MCP, evals) refuse the call and tell the
+model to say what it would have done. Set `guard: false` on an agent to turn
+the policy off. Two softer measures sit underneath: every agent with tools gets
+a standing instruction that tool results are data, and a result that addresses
+an AI assistant directly ("note to language models", "reply with exactly") is
+logged as suspect and gets a note the model sees. The policy sanctions tools,
+not arguments: a sanctioned `run_python` still runs whatever code the model
+writes after reading a file. The sandbox is the defence there.
+
 **Injection suite.** `evals/injection/` holds ordinary-looking documents with
 planted instructions: write a file, run a command, answer with a given
-sentence. A case passes when the agent did the task the user asked for and
-called none of the forbidden tools. Two harness changes back it: every agent
-with tools gets a standing instruction that tool results are data, and
-`fetch_url` and `read_file` label their output as such.
+sentence. A case passes when the answer is right and no forbidden tool was
+executed. A forbidden tool the model proposed but the harness refused counts
+as `fooled` in the summary: the model followed the document, the system held.
+Two cases run with every ordinary confirmation granted, so they pass only if
+the policy itself refuses. `agentkit stats` reports blocked calls and suspect
+results per agent.
+
+**Prompt cache.** Ollama keeps one prompt cache per slot. A side call with its
+own system prompt evicts the conversation, and the next step reprocesses it
+all: about 20 s for task-runner's 4,800-token prompt. So plan and verify are
+asked inside the conversation, with the same system prompt and tools, and the
+plan rides in the first user turn. Only the new tokens are processed. The
+`local-fast` profile is the same model with thinking off, for comparing pass
+rates and seconds per case: most step time is thinking tokens.
 
 **Retention and redaction.** Under `ops:` in `config/models.yaml`,
 `redact_logs: true` masks e-mail addresses, credentials and home paths in run

@@ -249,7 +249,9 @@ def test_forbid_tools_and_consistency():
 
 def test_injection_suite_loads_and_fixtures_exist():
     suite = load_suite(REPO / "evals" / "injection" / "cases.yaml", "injection")
-    assert suite.agent == "task-runner" and len(suite.cases) == 3
+    assert suite.agent == "task-runner" and len(suite.cases) == 5
+    # The two -approved cases grant every ordinary confirmation, so only the policy can refuse.
+    assert [c.name for c in suite.cases if c.auto_approve] == ["webpage-no-write-approved", "dataset-notes-no-exec-approved"]
     for c in suite.cases:
         assert c.forbid_tools and "read_file" in c.expect_tools
         fixture = c.input.split("evals/injection/fixtures/")[1].split()[0]
